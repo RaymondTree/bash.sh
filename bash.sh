@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  bash.sh —— 模拟终端  v1.3（新增标签页：tabs-config / tabs-N）
+#  bash.sh —— 模拟终端  v1.4（标签页：tabs-config / tabs-N，打完即跳，无需回车）
 #
 #  提示符：用户名@主机名(绿) :(白) 路径(蓝) $(白)   例：example@Ubuntu:~/Desktop$
 #
 #  标签页（默认开启）：
 #      tabs-config    进入"标签页"页面：列出所有标签页数量与标题(当前目录)
 #      tabs-1 … tabs-9 切换到第 N 个标签页；不存在则新建
-#                      （页面里也可以直接输入 tabs-N 切换；输入 q 返回）
+#                      ★ 打完最后一个字符就立刻跳，不用按回车；
+#                        跳转后原来那行 tabs-* 会被擦掉；
+#                        页面里同样免回车（q 也是打完即返回）。
+#                      想改回"回车确认"：./bash.sh --no-instant
 #
 #  用法：
 #      ./bash.sh               进入模拟终端（带标签页）
@@ -21,7 +24,7 @@
 
 set -o pipefail
 
-VERSION="1.3"
+VERSION="1.4"
 QUIET=0
 DOCTOR=0
 BASHSH_PLAIN=0
@@ -29,6 +32,7 @@ BASHSH_TITLE=1
 BASHSH_FLUSH=0
 RAW_TERM=0
 TABS_ENABLED=1
+BASHSH_INSTANT=1
 MAX_TABS=9
 
 usage() {
@@ -39,6 +43,7 @@ bash.sh —— 模拟终端启动器 v1.3
 
   -q, --quiet      不打印欢迎语，直接给出提示符
       --single     不启用标签页（单会话，v1.2 行为）
+      --no-instant 标签页命令要按回车才生效（默认是打完 tabs-* 立即跳转）
       --doctor     自检模式：打印终端环境信息 + 刷屏测试，不进入终端
       --plain      关闭所有颜色
       --no-title   不发送窗口标题(OSC)序列
@@ -50,6 +55,7 @@ bash.sh —— 模拟终端启动器 v1.3
 标签页（默认启用，最多 9 个）:
   tabs-config      打开标签页页面：看数量和各标签页标题(当前目录)
   tabs-1 … tabs-9  切换到第 N 个标签页；不存在则新建
+                   （打完就跳，不用回车；加 --no-instant 可改回回车确认）
   q                在页面里返回当前标签页
   退出某个标签页：在该标签页里 exit 或 Ctrl+D（关掉最后一个才退出整个终端）
 
@@ -61,6 +67,7 @@ for arg in "$@"; do
     case "$arg" in
         -q|--quiet)   QUIET=1 ;;
         --single)     TABS_ENABLED=0 ;;
+        --no-instant) BASHSH_INSTANT=0 ;;
         --doctor)     DOCTOR=1 ;;
         --plain)      BASHSH_PLAIN=1 ;;
         --no-title)   BASHSH_TITLE=0 ;;
@@ -269,11 +276,38 @@ if [ -n "$__tabs_dir" ]; then
     __tabs_leave() {          # $1 = config 或 目标标签页编号
         __tabs_save
         printf '%s' "$1" > "$__tabs_dir/request" 2>/dev/null
+        # 把刚输入的 tabs-* 从屏幕上擦掉：
+        #   即时触发 → 光标还在命令行上，清当前行即可
+        #   回车/Paste 触发 → 光标已到下一行，先上移一行再清
+        if [ "${__tabs_instant:-0}" = "1" ]; then
+            printf '\r\033[K'
+        else
+            printf '\033[1A\r\033[K'
+        fi
         exec 1>/dev/null 2>/dev/null    # 吞掉交互式 bash 退出时那行 "exit"
         exit 0
     }
 
+    # 免回车：把可能"打完 tabs-*"的按键逐个接管，收齐就立刻跳转
+    __tabs_instant=0
+    __tabs_key() {            # $1 = 刚按下的字符
+        local __c="$1"
+        READLINE_LINE="${READLINE_LINE:0:READLINE_POINT}${__c}${READLINE_LINE:READLINE_POINT}"
+        READLINE_POINT=$((READLINE_POINT + 1))
+        case "$READLINE_LINE" in
+            tabs-config) __tabs_instant=1; __tabs_leave config ;;
+            tabs-[1-9])  __tabs_instant=1; __tabs_leave "${READLINE_LINE#tabs-}" ;;
+        esac
+    }
+
     tabs-config() { __tabs_leave config; }
+    # 只接管"组成 tabs-config / tabs-N 所需的字符"，其他按键行为完全不变
+    if [ "${BASHSH_INSTANT:-1}" = "1" ]; then
+        for __ch in t a b s - c o n f i g 1 2 3 4 5 6 7 8 9; do
+            bind -x "\"${__ch}\":__tabs_key '${__ch}'" 2>/dev/null
+        done
+        unset __ch
+    fi
     tabs-1() { __tabs_leave 1; }
     tabs-2() { __tabs_leave 2; }
     tabs-3() { __tabs_leave 3; }
@@ -359,7 +393,9 @@ doctor() {
     sleep 1
     echo
     echo "── 标签页 ──"
-    printf '  状态: %s（最多 %s 个）\n' "$( [ "$TABS_ENABLED" -eq 1 ] && echo 已启用 || echo 已用 --single 关闭 )" "$MAX_TABS"
+    printf '  状态: %s（最多 %s 个，免回车跳转: %s）\n' \
+        "$( [ "$TABS_ENABLED" -eq 1 ] && echo 已启用 || echo 已用 --single 关闭 )" "$MAX_TABS" \
+        "$( [ "$BASHSH_INSTANT" -eq 1 ] && echo 开 || echo '关(--no-instant)' )"
     printf '  命令: tabs-config / tabs-1 … tabs-%s\n' "$MAX_TABS"
     echo
     echo "── 结论建议 ──"
@@ -382,7 +418,7 @@ fi
 normalize_term
 normalize_tty
 
-export BASHSH_PLAIN BASHSH_TITLE BASHSH_FLUSH BASHSH_MAX_TABS="$MAX_TABS"
+export BASHSH_PLAIN BASHSH_TITLE BASHSH_FLUSH BASHSH_INSTANT BASHSH_MAX_TABS="$MAX_TABS"
 
 # =============================================================================
 #  标签页控制器
@@ -429,7 +465,13 @@ tab_title() {                      # $1 = 编号 → 标题（当前目录，家
     esac
 }
 
+flush_typeahead() {                # 丢掉切换瞬间还堆在终端缓冲区里的按键
+    local __x
+    while IFS= read -rsn1 -t 0.02 __x 2>/dev/null; do :; done
+}
+
 run_tab() {                        # $1 = 编号；前台运行，直到它退出
+    flush_typeahead
     BASHSH_TABS_DIR="$TABS_DIR" \
     BASHSH_TAB_ID="$1" \
     HISTFILE="$TABS_DIR/tab$1.hist" \
@@ -470,15 +512,39 @@ render_page() {                    # $1 = 提示信息
     [ "${BASHSH_FLUSH:-0}" = "1" ] && printf '\0337\r\n\0338'
 }
 
-show_page() {                      # 标签页页面：静态列表 + 逐行读入
+page_read() {                      # 逐字符读入；凑够 tabs-config / tabs-N / q 立即返回
+    local buf="" ch st
+    ANSWER=""
+    while :; do
+        IFS= read -rsn1 ch; st=$?
+        if [ "$st" -gt 128 ]; then               # Ctrl+C 打断 → 当作返回
+            printf '^C\r\n'; ANSWER="q"; return 0
+        fi
+        if [ "$st" -ne 0 ]; then                 # Ctrl+D / EOF → 返回
+            printf '\r\n'; ANSWER=""; return 2
+        fi
+        case "$ch" in
+            $'\r'|$'\n'|'')                     # 回车：按普通输入处理
+                printf '\r\n'; ANSWER="$buf"; return 0 ;;
+            $'\x7f'|$'\b')                      # 退格
+                if [ -n "$buf" ]; then buf="${buf%?}"; printf '\b \b'; fi ;;
+            *)
+                buf+="$ch"; printf '%s' "$ch"
+                case "$buf" in
+                    tabs-config|tabs-[1-9]|q|Q)  # 打完即触发，无需回车
+                        printf '\r\033[K'; ANSWER="$buf"; return 0 ;;
+                esac ;;
+        esac
+    done
+}
+
+show_page() {                      # 标签页页面：静态列表 + 免回车输入
     local ans msg=""
     NEXT=""
+    flush_typeahead                # 别让触发跳转时多按的那下回车把页面关掉
     while :; do
         render_page "$msg"; msg=""
-        if ! IFS= read -r ans; then   # Ctrl+D / 读失败 → 返回当前标签页
-            NEXT=$CURRENT
-            break
-        fi
+        page_read; ans=$ANSWER
         case "$ans" in
             ''|q|Q)            NEXT=$CURRENT; break ;;
             tabs-[1-9])        NEXT=${ans#tabs-} ;;
