@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  bash.sh —— 模拟终端  v2.0
+#  bash.sh —— 模拟终端  v2.1
 #
 #  提示符：用户名@主机名(绿) :(白) 路径(蓝) $(白)   例：example@Ubuntu:~/Desktop$
 #
@@ -12,7 +12,9 @@
 #  v2.0 起每个标签页是一个常驻 bash，跑在自己的 pty 上：
 #      · 每个标签页有自己的画面，切回来时原样重放（之前的输出不会丢）
 #      · 后台标签页继续运行（切走时 ping 照样在 ping）
-#      · 前台程序运行时也能切标签（控制器统一收发键盘，会嗅探 tabs-*）
+#      · 前台程序运行时也能切标签（控制器统一收发键盘并嗅探 tabs-*，
+#        识别不依赖打字速度：快打走攒键，慢打走"最近输入"后缀匹配；
+#        另外直接读子进程 tty 的 icanon 判断"是否真有程序在前台"）
 #
 #  用法：
 #      ./bash.sh                进入
@@ -26,7 +28,7 @@
 
 set -o pipefail
 
-VERSION="2.0"
+VERSION="2.1"
 QUIET=0
 DOCTOR=0
 BASHSH_PLAIN=0
@@ -41,14 +43,16 @@ MAX_TABS=9
 
 usage() {
     cat <<'EOF'
-bash.sh —— 模拟终端启动器 v2.0
+bash.sh —— 模拟终端启动器 v2.1
 
 用法: ./bash.sh [选项]
 
   -q, --quiet      不打印欢迎语，直接给出提示符
       --single     不启用标签页（单会话）
       --no-sniff   有程序在前台跑时，不嗅探 tabs-*（切标签只能先回到提示符）
-      --hold-ms N  嗅探攒键时长（毫秒，默认 300）
+      --debug      把复用器的关键事件写到 /tmp/bash.sh.debug.log（排查用）
+      --hold-ms N  攒键时长（毫秒，默认 300；只是"尽量不把 tabs-* 送给前台程序"的优化，
+                   识别本身不依赖它，打字再慢也能切）
       --no-instant 标签页命令要按回车才生效（默认打完即跳）
       --doctor     自检模式：打印终端环境信息 + 刷屏测试，不进入终端
       --plain      关闭所有颜色
@@ -80,6 +84,7 @@ while [ $# -gt 0 ]; do
         --raw-term)     RAW_TERM=1 ;;
         --no-instant)   BASHSH_INSTANT=0 ;;
         --no-sniff)     BASHSH_SNIFF=0 ;;
+        --debug)        BASHSH_DEBUG="/tmp/bash.sh.debug.log" ;;
         --hold-ms)      shift; BASHSH_HOLD="$(awk -v m="${1:-300}" 'BEGIN{printf "%.3f", m/1000}')" ;;
         --hold-ms=*)    BASHSH_HOLD="$(awk -v m="${1#*=}" 'BEGIN{printf "%.3f", m/1000}')" ;;
         -h|--help)      usage; exit 0 ;;
@@ -350,9 +355,22 @@ HOLD = float(os.environ.get("BASHSH_HOLD", "0.30"))
 SNIFF = os.environ.get("BASHSH_SNIFF", "1") == "1"
 BUFCAP = 64 * 1024
 FLUSH = os.environ.get("BASHSH_FLUSH", "0") == "1"
+DEBUG_LOG = os.environ.get("BASHSH_DEBUG", "")
+
+
+def dbg(msg):
+    if not DEBUG_LOG:
+        return
+    try:
+        with open(DEBUG_LOG, "a", encoding="utf-8") as f:
+            f.write("%.3f %s\n" % (time.time(), msg))
+    except OSError:
+        pass
 FLUSH_SEQ = b"\x1b7\r\n\x1b8"
 CLEAR = b"\x1b[0m\x1b[2J\x1b[H"
 PATTERNS = ["tabs-config"] + ["tabs-%d" % i for i in range(1, MAX_TABS + 1)]
+PAT_SET = set(PATTERNS)
+MAXPLEN = max(len(p) for p in PATTERNS)
 
 
 def tty_size():
@@ -368,6 +386,9 @@ class Tab:
         self.idx = idx
         self.mode = "prompt"
         self.buf = bytearray()
+        self.recent_in = bytearray()     # 最近真正发给子进程的按键（慢速输入时靠它兜底）
+        self.recent_out = bytearray()    # 最近输出（判断子进程有没有回显我们打的字）
+        self.swallow = bytearray()       # 还没来得及回显的按键（到了直接吞掉，不上屏）
         self.alive = True
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
@@ -385,6 +406,14 @@ class Tab:
             fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
         except OSError:
             pass
+
+    def foreground_busy(self):
+        """子进程的 tty 是否处于规范模式：ping/sleep 这类程序跑着时 icanon 是开的，
+        而 bash 的 readline 在提示符处会关掉它 —— 比"提示符通知"更可靠"""
+        try:
+            return bool(termios.tcgetattr(self.fd)[3] & termios.ICANON)
+        except (OSError, termios.error):
+            return False
 
     def write(self, data):
         if self.alive and data:
@@ -443,6 +472,8 @@ class Mux:
         return [t for t in self.tabs.values() if t.alive]
 
     def switch(self, idx, replay=True):
+        self.cand = b""
+        self.hold_until = None
         tab = self.ensure(idx)
         self.active = tab
         if replay:
@@ -484,7 +515,18 @@ class Mux:
         if not data:
             self.close(tab)
             return
+        if tab.swallow:
+            i = 0
+            while i < len(data) and tab.swallow and data[i] == tab.swallow[0]:
+                tab.swallow = tab.swallow[1:]
+                i += 1
+            if i:
+                data = data[i:]
+                dbg("  swallowed %d byte(s)" % i)
+            if not data:
+                return
         tab.append(data)
+        tab.recent_out = bytearray((bytes(tab.recent_out) + data)[-64:])
         if tab is self.active and not self.page:
             self.emit(data)
 
@@ -575,6 +617,54 @@ class Mux:
         else:
             self.switch(int(s[5:]))
 
+    def send_bytes(self, tab, data):
+        """真正把按键送给子进程，并记下"最近输入"用于慢速输入的兜底识别"""
+        tab.write(data)
+        tab.recent_in = bytearray((bytes(tab.recent_in) + data)[-32:])
+        if DEBUG_LOG:
+            dbg("  -> tab%d %r" % (tab.idx, bytes(data)))
+
+    def ring_hit(self, tab):
+        """看最近发出去的按键末尾是否正好凑成 tabs-*（不依赖打字速度）"""
+        n = min(len(tab.recent_in), MAXPLEN)
+        for L in range(1, n + 1):
+            tail = bytes(tab.recent_in[-L:]).decode("latin-1")
+            if tail in PAT_SET:
+                tab.recent_in.clear()
+                self.intercept(tab, tail, residue=True)
+                return True
+        return False
+
+    def erase_echo(self, tab, pat):
+        """擦掉子进程回显的 tabs-*；还没回显到的部分标记为 swallow，到了直接吞掉"""
+        pb = pat.encode()
+        shown = bytes(tab.recent_out)
+        k = 0
+        for i in range(len(pb), 0, -1):          # 已经回显了几位（最长后缀匹配）
+            if shown.endswith(pb[:i]):
+                k = i
+                break
+        if k == 0:
+            return                                # 子进程没回显（比如 vim 这种 no-echo）
+        seq = b"\b" * k + b" " * k + b"\b" * k
+        if len(tab.buf) >= k and bytes(tab.buf).endswith(pb[:k]):
+            del tab.buf[-k:]
+        tab.recent_out = bytearray(shown[:-k])
+        tab.buf += seq
+        if tab is self.active and not self.page:
+            self.emit(seq)
+        if k < len(pb):
+            tab.swallow = bytearray(pb[k:])       # 其余几位回显到达后吞掉
+            dbg("  swallow %r" % bytes(tab.swallow))
+
+    def intercept(self, tab, s, residue):
+        dbg("intercept %r residue=%s mode=%s tab=%d" % (s, residue, tab.mode, tab.idx))
+        if residue:
+            self.erase_echo(tab, s)
+        self.cand = b""
+        self.hold_until = None
+        self.accept_pattern(s)
+
     def on_input(self):
         try:
             data = os.read(0, 4096)
@@ -589,29 +679,41 @@ class Mux:
         tab = self.active
         if tab is None:
             return
+        busy = tab.mode == "running" or tab.foreground_busy()
+        dbg("input %r mode=%s busy=%s" % (data, tab.mode, busy))
         for b in data:
-            if SNIFF and tab.mode == "running":
-                self.cand += bytes([b])
-                s = self.cand.decode("latin-1")
-                if any(p.startswith(s) for p in PATTERNS):
-                    if s in PATTERNS:
-                        self.cand = b""
-                        self.hold_until = None
-                        self.accept_pattern(s)
+            if SNIFF and busy:
+                ch = chr(b)
+                # 攒键：能继续构成 tabs-* 前缀就先不送给子进程（快打时最干净）
+                if self.cand or any(p.startswith(ch) for p in PATTERNS):
+                    self.cand += bytes([b])
+                    s = self.cand.decode("latin-1")
+                    if any(p.startswith(s) for p in PATTERNS):
+                        if s in PAT_SET:
+                            self.intercept(tab, s, residue=False)
+                            return
+                        self.hold_until = time.time() + HOLD
+                        continue
+                    self.send_bytes(tab, self.cand)      # 走不通了，整段送给子进程
+                    self.cand = b""
+                    self.hold_until = None
+                    if self.ring_hit(tab):
                         return
-                    self.hold_until = time.time() + HOLD
                     continue
-                tab.write(self.cand)
-                self.cand = b""
-                self.hold_until = None
+                self.send_bytes(tab, bytes([b]))
+                if self.ring_hit(tab):
+                    return
             else:
-                tab.write(bytes([b]))
+                self.send_bytes(tab, bytes([b]))
                 if b in (10, 13):
                     tab.mode = "running"
+                    dbg("  tab%d -> running" % tab.idx)
 
     def flush_cand(self):
         if self.cand and self.active is not None:
-            self.active.write(self.cand)
+            self.send_bytes(self.active, self.cand)
+            if self.ring_hit(self.active):
+                return
         self.cand = b""
         self.hold_until = None
 
@@ -632,6 +734,7 @@ class Mux:
                 t = self.tabs.get(idx)
                 if t:
                     t.mode = "prompt"
+                    dbg("  tab%d -> prompt" % idx)
             elif line in PATTERNS or line == "config":
                 if line == "config":
                     line = "tabs-config"
@@ -657,16 +760,18 @@ class Mux:
                 r = []
             if self.hold_until is not None and time.time() >= self.hold_until:
                 self.flush_cand()
-            for fd in r:
-                if fd == 0:
-                    self.on_input()
-                elif fd == self.ctl:
+            for fd in r:                       # ① 控制通道（提示符通知 / 切换请求）
+                if fd == self.ctl:
                     self.on_ctl()
-                else:
+            for fd in r:                       # ② 子进程输出
+                if fd not in (0, self.ctl):
                     for t in self.live():
                         if t.fd == fd:
                             self.on_output(t)
                             break
+            for fd in r:                       # ③ 键盘最后处理，避免被旧通知覆盖状态
+                if fd == 0:
+                    self.on_input()
             if self.quit:
                 break
 
@@ -848,6 +953,11 @@ fi
 if [ "$TABS_ENABLED" -eq 1 ] && write_mux; then
     export BASHSH_RC="$RC_FILE" BASHSH_TABS_DIR="$TABS_DIR" BASHSH_BASH="$BASH_BIN"
     export BASHSH_HOLD BASHSH_SNIFF="$BASHSH_SNIFF" BASHSH_MUX=1
+    if [ -n "${BASHSH_DEBUG:-}" ]; then
+        : > "$BASHSH_DEBUG" 2>/dev/null
+        export BASHSH_DEBUG
+        echo "bash.sh: 调试日志 -> $BASHSH_DEBUG" >&2
+    fi
     "$PYTHON_BIN" "$MUX_PY"
     __status=$?
     if [ "$__status" -ne 0 ]; then
