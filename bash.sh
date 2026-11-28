@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  bash.sh —— 模拟终端  v2.4
+#  bash.sh —— 模拟终端  v2.5
 #
 #  提示符：用户名@主机名(绿) :(白) 路径(蓝) $(白)   例：example@Ubuntu:~/Desktop$
 #
@@ -13,6 +13,9 @@
 #      tabs-tab        给当前标签页送一个 Tab（网页控制台里 Tab 常被浏览器拿去切焦点）
 #      tabs-enter      给当前标签页送一个回车
 #      打完即跳，不用回车；跳转后原来那行 tabs-* 会被擦掉。
+#      识别的是"行尾这个词"，所以写了一半的命令后面也能接：
+#          cd /ho 然后打 tabs-tab  → 补全成 cd /home/（行里其它内容保留）
+#          echo hi 然后打 tabs-enter → 直接执行这行
 #      在 tabs-config 页面里：直接打数字（1-9）立刻跳转，也可以打 tabs-N，q 返回。
 #
 #  v2.0 起每个标签页是一个常驻 bash，跑在自己的 pty 上：
@@ -38,7 +41,7 @@
 
 set -o pipefail
 
-VERSION="2.4"
+VERSION="2.5"
 QUIET=0
 DOCTOR=0
 BASHSH_PLAIN=0
@@ -53,7 +56,7 @@ MAX_TABS=9
 
 usage() {
     cat <<'EOF'
-bash.sh —— 模拟终端启动器 v2.4
+bash.sh —— 模拟终端启动器 v2.5
 
 用法: ./bash.sh [选项]
 
@@ -313,15 +316,33 @@ if [ -n "$__tabs_ctl" ]; then
         __tabs_instant=0
     }
 
+    __tabs_trim_word() {                 # $1 = 行尾要吃掉的那个词
+        local n=${#1}
+        if [ "${#READLINE_LINE}" -ge "$n" ]; then
+            READLINE_LINE="${READLINE_LINE:0:$((${#READLINE_LINE}-n))}"
+            READLINE_POINT=${#READLINE_LINE}
+        fi
+    }
+
+    __tabs_send_keep() {                 # 送请求，但保留行里其它内容（tabs-tab / tabs-enter）
+        printf '%s\n' "$1" > "$__tabs_ctl" 2>/dev/null
+        __tabs_instant=0
+    }
+
     __tabs_key() {                       # 免回车：每敲一个字符就检查
-        local __c="$1"
+        local __c="$1" __l
         READLINE_LINE="${READLINE_LINE:0:READLINE_POINT}${__c}${READLINE_LINE:READLINE_POINT}"
         READLINE_POINT=$((READLINE_POINT + 1))
-        case "$READLINE_LINE" in
-            tabs-config|tabs-exit|tabs-clear|tabs-enter|tabs-tab)
-                         __tabs_instant=1; __tabs_request "$READLINE_LINE" ;;
-            tabs-kill)   __tabs_instant=1; __tabs_kill_local ;;
-            tabs-[1-9])  __tabs_instant=1; __tabs_request "${READLINE_LINE#tabs-}" ;;
+        __l="$READLINE_LINE"
+        # 认的是"行尾这个词"，所以 cd /ho 后面接 tabs-tab 也能起作用
+        case "$__l" in
+            *tabs-tab)    __tabs_trim_word tabs-tab;   __tabs_send_keep tabs-tab ;;
+            *tabs-enter)  __tabs_trim_word tabs-enter; __tabs_send_keep tabs-enter ;;
+            *tabs-kill)   __tabs_instant=1; __tabs_kill_local ;;
+            *tabs-config) __tabs_instant=1; __tabs_request tabs-config ;;
+            *tabs-exit)   __tabs_instant=1; __tabs_request tabs-exit ;;
+            *tabs-clear)  __tabs_instant=1; __tabs_request tabs-clear ;;
+            *tabs-[1-9])  __tabs_instant=1; __tabs_request "${__l##*tabs-}" ;;
         esac
     }
 
