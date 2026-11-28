@@ -8,6 +8,7 @@
 #      tabs-config     打开标签页页面（列出数量、各标签页标题、是否在跑程序）
 #      tabs-1 … tabs-9 切换到第 N 个标签页；不存在则新建
 #      打完即跳，不用回车；跳转后原来那行 tabs-* 会被擦掉。
+#      在 tabs-config 页面里：直接打数字（1-9）立刻跳转，也可以打 tabs-N，q 返回。
 #
 #  v2.0 起每个标签页是一个常驻 bash，跑在自己的 pty 上：
 #      · 每个标签页有自己的画面，切回来时原样重放（之前的输出不会丢）
@@ -560,7 +561,7 @@ class Mux:
             out.append("\x1b[1;32m %s %d\x1b[0m   %s%s" % (mark, i, t.title(), run))
         out.append("──────────────────────────────────────────────────────────")
         out.append("\x1b[2m  共 %d 个标签页（最多 %d 个）\x1b[0m" % (len(self.live()), MAX_TABS))
-        out.append("  输入 \x1b[1;32mtabs-1\x1b[0m … \x1b[1;32mtabs-%d\x1b[0m 切换（打完即跳，不用回车）" % MAX_TABS)
+        out.append("  输入 \x1b[1;32mtabs-1\x1b[0m … \x1b[1;32mtabs-%d\x1b[0m 或直接打数字切换（打完即跳，不用回车）" % MAX_TABS)
         out.append("  \x1b[1;32mq\x1b[0m 返回当前标签页")
         if self.page_msg:
             out.append("")
@@ -616,6 +617,17 @@ class Mux:
             if b < 32 or b == 27:
                 continue
             ch = chr(b)
+            if ch.isdigit():                   # 直接打数字即跳（免回车），不存在则新建
+                n = int(ch)
+                if n == 0:
+                    self.page_msg = "没有 0 号标签页：请输入 1 … %d" % MAX_TABS
+                    self.page_line = ""
+                    self.page_render()
+                    return
+                self.page_line = ""
+                self.switch(n)
+                self.page_close()
+                return
             self.page_line += ch
             os.write(1, ch.encode("utf-8"))
             if self.page_line in PATTERNS or self.page_line in ("q", "Q"):
