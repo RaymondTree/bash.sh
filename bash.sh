@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  bash.sh —— 模拟终端  v2.1
+#  bash.sh —— 模拟终端  v2.2
 #
 #  提示符：用户名@主机名(绿) :(白) 路径(蓝) $(白)   例：example@Ubuntu:~/Desktop$
 #
@@ -15,6 +15,10 @@
 #      · 前台程序运行时也能切标签（控制器统一收发键盘并嗅探 tabs-*，
 #        识别不依赖打字速度：快打走攒键，慢打走"最近输入"后缀匹配；
 #        另外直接读子进程 tty 的 icanon 判断"是否真有程序在前台"）
+#      · 前台程序运行时，候选串（tabs-* 的开头几位）由我们接管上屏、子进程的回显一律丢弃，
+#        所以即使输出插在回显中间（比如 ping 正常 IP 每秒回一行，把 tabs- 和 config 隔开），
+#        屏幕和缓冲里都不会留下 tabs-* 的痕迹；候选串闲置 0.9 秒还没凑成模式就自动补上屏，
+#        保证在 cat/REPL 里打字看得见（BASHSH_REVEAL=秒数 可调）
 #
 #  用法：
 #      ./bash.sh                进入
@@ -28,7 +32,7 @@
 
 set -o pipefail
 
-VERSION="2.1"
+VERSION="2.2"
 QUIET=0
 DOCTOR=0
 BASHSH_PLAIN=0
@@ -43,7 +47,7 @@ MAX_TABS=9
 
 usage() {
     cat <<'EOF'
-bash.sh —— 模拟终端启动器 v2.1
+bash.sh —— 模拟终端启动器 v2.2
 
 用法: ./bash.sh [选项]
 
@@ -355,6 +359,7 @@ HOLD = float(os.environ.get("BASHSH_HOLD", "0.30"))
 SNIFF = os.environ.get("BASHSH_SNIFF", "1") == "1"
 BUFCAP = 64 * 1024
 FLUSH = os.environ.get("BASHSH_FLUSH", "0") == "1"
+REVEAL_IDLE = float(os.environ.get("BASHSH_REVEAL", "0.9"))   # 隐藏按键闲置多久后补上屏
 DEBUG_LOG = os.environ.get("BASHSH_DEBUG", "")
 
 
@@ -387,8 +392,10 @@ class Tab:
         self.mode = "prompt"
         self.buf = bytearray()
         self.recent_in = bytearray()     # 最近真正发给子进程的按键（慢速输入时靠它兜底）
-        self.recent_out = bytearray()    # 最近输出（判断子进程有没有回显我们打的字）
-        self.swallow = bytearray()       # 还没来得及回显的按键（到了直接吞掉，不上屏）
+        self.echoq = bytearray()         # 已送给子进程、其回显应当丢弃的按键（由我们负责上屏）
+        self.echoq_since = 0.0           # 队列里最早一条的时间（超时作废，避免卡住）
+        self.hidden = bytearray()        # 当前 tabs-* 候选串中"藏着还没上屏"的按键
+        self.swallow = bytearray()
         self.alive = True
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
@@ -414,6 +421,14 @@ class Tab:
             return bool(termios.tcgetattr(self.fd)[3] & termios.ICANON)
         except (OSError, termios.error):
             return False
+
+    def echoes(self):
+        """子进程的 tty 会不会把按键回显出来（icanon+echo）：ping/cat 会，vim 不会"""
+        try:
+            lf = termios.tcgetattr(self.fd)[3]
+        except (OSError, termios.error):
+            return False
+        return bool(lf & termios.ICANON) and bool(lf & termios.ECHO)
 
     def write(self, data):
         if self.alive and data:
@@ -454,6 +469,7 @@ class Mux:
         self.page = False
         self.cand = b""
         self.hold_until = None
+        self.hidden_idle = 0.0
         self.page_line = ""
         self.page_msg = ""
         self.quit = False
@@ -474,6 +490,10 @@ class Mux:
     def switch(self, idx, replay=True):
         self.cand = b""
         self.hold_until = None
+        for t in self.tabs.values():
+            t.hidden = bytearray()
+            t.echoq = bytearray()
+            t.swallow = bytearray()
         tab = self.ensure(idx)
         self.active = tab
         if replay:
@@ -515,18 +535,11 @@ class Mux:
         if not data:
             self.close(tab)
             return
-        if tab.swallow:
-            i = 0
-            while i < len(data) and tab.swallow and data[i] == tab.swallow[0]:
-                tab.swallow = tab.swallow[1:]
-                i += 1
-            if i:
-                data = data[i:]
-                dbg("  swallowed %d byte(s)" % i)
+        if tab.echoq or tab.swallow:
+            data = self.strip_echo(tab, data)
             if not data:
                 return
         tab.append(data)
-        tab.recent_out = bytearray((bytes(tab.recent_out) + data)[-64:])
         if tab is self.active and not self.page:
             self.emit(data)
 
@@ -617,12 +630,101 @@ class Mux:
         else:
             self.switch(int(s[5:]))
 
-    def send_bytes(self, tab, data):
-        """真正把按键送给子进程，并记下"最近输入"用于慢速输入的兜底识别"""
+    def send_bytes(self, tab, data, hide=False):
+        """把按键送给子进程。hide=True：这一段可能是 tabs-* 的开头，先不在屏幕上显示，
+        并记进 echoq 丢弃子进程的回显 —— 这样输出插进回显中间时也不会留下痕迹"""
         tab.write(data)
         tab.recent_in = bytearray((bytes(tab.recent_in) + data)[-32:])
-        if DEBUG_LOG:
-            dbg("  -> tab%d %r" % (tab.idx, bytes(data)))
+        printable = all(32 <= b <= 126 for b in data)
+        if hide and printable and tab.echoes():
+            if not tab.echoq:
+                tab.echoq_since = time.time()
+            tab.echoq += data
+            tab.hidden += data
+            self.hidden_idle = time.time()
+        dbg("  -> tab%d %r hide=%s hidden=%r" % (tab.idx, bytes(data), hide, bytes(tab.hidden)))
+
+    # ---------- 回显的丢弃与补上屏 ----------
+    ECHO_TTL = 1.5
+
+    def strip_echo(self, tab, data):
+        """从子进程输出里摘掉它对按键的回显（块首逐字节；块中要求连续 >=3 位）"""
+        q = tab.echoq
+        if q and time.time() - tab.echoq_since > self.ECHO_TTL:
+            dbg("  echoq 超时作废 %r" % bytes(q))
+            q.clear()
+        if tab.swallow:
+            i = 0
+            while i < len(data) and tab.swallow and data[i] == tab.swallow[0]:
+                tab.swallow = tab.swallow[1:]
+                i += 1
+            data = data[i:]
+            if not data:
+                return data
+        if not q:
+            return data
+        i = 0
+        while i < len(data) and q and data[i] == q[0]:
+            del q[:1]
+            i += 1
+        out = bytearray(data[i:])
+        if q and len(out) > 3:                    # 输出插在回显中间的情况
+            res = bytearray()
+            j = 0
+            while j < len(out):
+                run = 0
+                while run < len(q) and j + run < len(out) and out[j + run] == q[run]:
+                    run += 1
+                if run >= 3:
+                    del q[:run]
+                    j += run
+                else:
+                    res.append(out[j])
+                    j += 1
+            out = res
+        if not q:
+            tab.echoq_since = 0.0
+        return bytes(out)
+
+    def check_idle_reveal(self):
+        """藏着的按键闲置太久（显然不是 tabs-*）就补上屏，免得在 cat/REPL 里打字看不见"""
+        tab = self.active
+        if tab is None or self.page or not tab.hidden:
+            return
+        if self.hidden_idle and time.time() - self.hidden_idle >= REVEAL_IDLE:
+            self.hidden_idle = 0.0
+            self.force_reveal(tab)
+            self.cand = b""
+            self.hold_until = None
+
+    def force_reveal(self, tab):
+        h = bytes(tab.hidden)
+        if not h:
+            return
+        tab.hidden = bytearray()
+        tab.append(h)
+        if tab is self.active and not self.page:
+            self.emit(h)
+        dbg("  force reveal %r" % h)
+
+    def reveal_if_broken(self, tab):
+        """候选串断了：把藏着没上屏的按键补上屏（它们早已送进程序）"""
+        h = bytes(tab.hidden)
+        if not h:
+            return
+        keep = 0
+        for L in range(min(len(h), MAXPLEN), 0, -1):
+            if any(p.startswith(h[-L:].decode("latin-1")) for p in PATTERNS):
+                keep = L
+                break
+        if keep == len(h):
+            return
+        show = h[:len(h) - keep] if keep else h
+        tab.hidden = bytearray(h[len(h) - keep:]) if keep else bytearray()
+        tab.append(show)
+        if tab is self.active and not self.page:
+            self.emit(show)
+        dbg("  reveal %r (keep %d)" % (show, keep))
 
     def ring_hit(self, tab):
         """看最近发出去的按键末尾是否正好凑成 tabs-*（不依赖打字速度）"""
@@ -635,32 +737,25 @@ class Mux:
                 return True
         return False
 
-    def erase_echo(self, tab, pat):
-        """擦掉子进程回显的 tabs-*；还没回显到的部分标记为 swallow，到了直接吞掉"""
+    def drop_hidden(self, tab, pat):
+        """识别成功：把候选串相关的隐藏按键彻底丢弃；夹在里面的无关按键补上屏"""
         pb = pat.encode()
-        shown = bytes(tab.recent_out)
-        k = 0
-        for i in range(len(pb), 0, -1):          # 已经回显了几位（最长后缀匹配）
-            if shown.endswith(pb[:i]):
-                k = i
-                break
-        if k == 0:
-            return                                # 子进程没回显（比如 vim 这种 no-echo）
-        seq = b"\b" * k + b" " * k + b"\b" * k
-        if len(tab.buf) >= k and bytes(tab.buf).endswith(pb[:k]):
-            del tab.buf[-k:]
-        tab.recent_out = bytearray(shown[:-k])
-        tab.buf += seq
-        if tab is self.active and not self.page:
-            self.emit(seq)
-        if k < len(pb):
-            tab.swallow = bytearray(pb[k:])       # 其余几位回显到达后吞掉
-            dbg("  swallow %r" % bytes(tab.swallow))
+        h = bytes(tab.hidden)
+        if h:
+            rest = h[:-len(pb)] if h.endswith(pb) else h
+            if rest:
+                tab.append(rest)
+                if tab is self.active and not self.page:
+                    self.emit(rest)
+        tab.hidden = bytearray()
+        tab.echoq = bytearray()
+        tab.echoq_since = 0.0
+        tab.swallow = bytearray()
+        dbg("  drop hidden, echoq=%r" % bytes(tab.echoq))
 
-    def intercept(self, tab, s, residue):
+    def intercept(self, tab, s, residue=True):
         dbg("intercept %r residue=%s mode=%s tab=%d" % (s, residue, tab.mode, tab.idx))
-        if residue:
-            self.erase_echo(tab, s)
+        self.drop_hidden(tab, s)
         self.cand = b""
         self.hold_until = None
         self.accept_pattern(s)
@@ -683,35 +778,49 @@ class Mux:
         dbg("input %r mode=%s busy=%s" % (data, tab.mode, busy))
         for b in data:
             if SNIFF and busy:
-                ch = chr(b)
-                # 攒键：能继续构成 tabs-* 前缀就先不送给子进程（快打时最干净）
-                if self.cand or any(p.startswith(ch) for p in PATTERNS):
-                    self.cand += bytes([b])
-                    s = self.cand.decode("latin-1")
-                    if any(p.startswith(s) for p in PATTERNS):
-                        if s in PAT_SET:
-                            self.intercept(tab, s, residue=False)
-                            return
-                        self.hold_until = time.time() + HOLD
-                        continue
-                    self.send_bytes(tab, self.cand)      # 走不通了，整段送给子进程
-                    self.cand = b""
-                    self.hold_until = None
-                    if self.ring_hit(tab):
-                        return
-                    continue
-                self.send_bytes(tab, bytes([b]))
-                if self.ring_hit(tab):
+                if self.busy_key(tab, b):
                     return
             else:
                 self.send_bytes(tab, bytes([b]))
                 if b in (10, 13):
                     tab.mode = "running"
+                    tab.recent_in.clear()
                     dbg("  tab%d -> running" % tab.idx)
+
+    def busy_key(self, tab, b):
+        """有程序在前台时的一个按键：攒键 → 送程序 → 决定上不上屏。返回 True 表示已切走"""
+        if not (32 <= b <= 126):        # 回车、Tab、Ctrl+C、退格：先把藏着的前缀补上屏
+            self.cand = b""
+            self.hold_until = None
+            self.force_reveal(tab)
+            self.send_bytes(tab, bytes([b]))
+            if b in (10, 13):
+                tab.recent_in.clear()
+            return False
+        ch = chr(b)
+        if self.cand or any(p.startswith(ch) for p in PATTERNS):
+            self.cand += bytes([b])
+            s = self.cand.decode("latin-1")
+            if any(p.startswith(s) for p in PATTERNS):
+                if s in PAT_SET:
+                    self.cand = b""
+                    self.hold_until = None
+                    self.intercept(tab, s, residue=False)   # 这些字节从未送给程序，不会回显
+                    return True
+                self.hold_until = time.time() + HOLD
+                return False
+            cand, self.cand = self.cand, b""
+            self.hold_until = None
+            self.send_bytes(tab, cand, hide=True)            # 前缀断了：整段送出去
+            self.reveal_if_broken(tab)
+            return self.ring_hit(tab)
+        self.send_bytes(tab, bytes([b]), hide=True)
+        self.reveal_if_broken(tab)
+        return self.ring_hit(tab)
 
     def flush_cand(self):
         if self.cand and self.active is not None:
-            self.send_bytes(self.active, self.cand)
+            self.send_bytes(self.active, self.cand, hide=True)
             if self.ring_hit(self.active):
                 return
         self.cand = b""
@@ -752,6 +861,9 @@ class Mux:
             timeout = None
             if self.hold_until is not None:
                 timeout = max(0.0, self.hold_until - time.time())
+            if self.hidden_idle:                     # 藏着的按键要等"闲置补上屏"的定时器
+                left = max(0.0, REVEAL_IDLE - (time.time() - self.hidden_idle))
+                timeout = left if timeout is None else min(timeout, left)
             try:
                 r, _, _ = select.select(fds, [], [], timeout)
             except InterruptedError:
@@ -772,6 +884,7 @@ class Mux:
             for fd in r:                       # ③ 键盘最后处理，避免被旧通知覆盖状态
                 if fd == 0:
                     self.on_input()
+            self.check_idle_reveal()
             if self.quit:
                 break
 
