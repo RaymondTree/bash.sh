@@ -1,30 +1,32 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  bash.sh —— 模拟终端  v1.4（标签页：tabs-config / tabs-N，打完即跳，无需回车）
+#  bash.sh —— 模拟终端  v2.0
 #
 #  提示符：用户名@主机名(绿) :(白) 路径(蓝) $(白)   例：example@Ubuntu:~/Desktop$
 #
-#  标签页（默认开启）：
-#      tabs-config    进入"标签页"页面：列出所有标签页数量与标题(当前目录)
+#  标签页（默认开启，最多 9 个）：
+#      tabs-config     打开标签页页面（列出数量、各标签页标题、是否在跑程序）
 #      tabs-1 … tabs-9 切换到第 N 个标签页；不存在则新建
-#                      ★ 打完最后一个字符就立刻跳，不用按回车；
-#                        跳转后原来那行 tabs-* 会被擦掉；
-#                        页面里同样免回车（q 也是打完即返回）。
-#                      想改回"回车确认"：./bash.sh --no-instant
+#      打完即跳，不用回车；跳转后原来那行 tabs-* 会被擦掉。
+#
+#  v2.0 起每个标签页是一个常驻 bash，跑在自己的 pty 上：
+#      · 每个标签页有自己的画面，切回来时原样重放（之前的输出不会丢）
+#      · 后台标签页继续运行（切走时 ping 照样在 ping）
+#      · 前台程序运行时也能切标签（控制器统一收发键盘，会嗅探 tabs-*）
 #
 #  用法：
-#      ./bash.sh               进入模拟终端（带标签页）
-#      ./bash.sh --single      不开标签页，单会话（旧行为）
-#      ./bash.sh --doctor      自检
-#      ./bash.sh --plain       无颜色
-#      ./bash.sh --no-title    不发窗口标题序列
-#      ./bash.sh --flush       攒行链路（串口/网页控制台）兼容
-#      ./bash.sh -q            不打印欢迎语
+#      ./bash.sh                进入
+#      ./bash.sh --single       不要标签页（单会话）
+#      ./bash.sh --no-sniff     不在前台程序运行期间嗅探 tabs-*（省掉 300ms 攒键）
+#      ./bash.sh --hold-ms 150  嗅探攒键时长（默认 300，越小越跟手但越难命中）
+#      ./bash.sh --no-instant   标签页命令要按回车才生效
+#      ./bash.sh --doctor       自检
+#      ./bash.sh --plain / --no-title / --flush / --raw-term
 # =============================================================================
 
 set -o pipefail
 
-VERSION="1.4"
+VERSION="2.0"
 QUIET=0
 DOCTOR=0
 BASHSH_PLAIN=0
@@ -33,17 +35,21 @@ BASHSH_FLUSH=0
 RAW_TERM=0
 TABS_ENABLED=1
 BASHSH_INSTANT=1
+BASHSH_SNIFF=1
+BASHSH_HOLD="0.30"
 MAX_TABS=9
 
 usage() {
     cat <<'EOF'
-bash.sh —— 模拟终端启动器 v1.3
+bash.sh —— 模拟终端启动器 v2.0
 
 用法: ./bash.sh [选项]
 
   -q, --quiet      不打印欢迎语，直接给出提示符
-      --single     不启用标签页（单会话，v1.2 行为）
-      --no-instant 标签页命令要按回车才生效（默认是打完 tabs-* 立即跳转）
+      --single     不启用标签页（单会话）
+      --no-sniff   有程序在前台跑时，不嗅探 tabs-*（切标签只能先回到提示符）
+      --hold-ms N  嗅探攒键时长（毫秒，默认 300）
+      --no-instant 标签页命令要按回车才生效（默认打完即跳）
       --doctor     自检模式：打印终端环境信息 + 刷屏测试，不进入终端
       --plain      关闭所有颜色
       --no-title   不发送窗口标题(OSC)序列
@@ -53,37 +59,40 @@ bash.sh —— 模拟终端启动器 v1.3
   -v, --version    显示版本
 
 标签页（默认启用，最多 9 个）:
-  tabs-config      打开标签页页面：看数量和各标签页标题(当前目录)
+  tabs-config      打开标签页页面：数量 / 各标签页标题 / 是否在跑程序
   tabs-1 … tabs-9  切换到第 N 个标签页；不存在则新建
-                   （打完就跳，不用回车；加 --no-instant 可改回回车确认）
-  q                在页面里返回当前标签页
-  退出某个标签页：在该标签页里 exit 或 Ctrl+D（关掉最后一个才退出整个终端）
+  q                在页面里返回当前标签页（打完即返回）
+  关掉标签页：在该标签页里 exit 或 Ctrl+D（关掉最后一个才退出整个终端）
 
-提示符: 用户名@主机名(绿) :(白) 路径(蓝) $(白)
+每个标签页是独立常驻的 shell：各自的目录/变量/历史，各自一块画面，
+后台标签页里的程序会继续运行。
 EOF
 }
 
-for arg in "$@"; do
-    case "$arg" in
-        -q|--quiet)   QUIET=1 ;;
-        --single)     TABS_ENABLED=0 ;;
-        --no-instant) BASHSH_INSTANT=0 ;;
-        --doctor)     DOCTOR=1 ;;
-        --plain)      BASHSH_PLAIN=1 ;;
-        --no-title)   BASHSH_TITLE=0 ;;
-        --flush)      BASHSH_FLUSH=1 ;;
-        --raw-term)   RAW_TERM=1 ;;
-        -h|--help)    usage; exit 0 ;;
-        -v|--version) echo "bash.sh $VERSION"; exit 0 ;;
-        *) echo "bash.sh: 未知参数: $arg（试试 ./bash.sh -h）" >&2; exit 2 ;;
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -q|--quiet)     QUIET=1 ;;
+        --single)       TABS_ENABLED=0 ;;
+        --doctor)       DOCTOR=1 ;;
+        --plain)        BASHSH_PLAIN=1 ;;
+        --no-title)     BASHSH_TITLE=0 ;;
+        --flush)        BASHSH_FLUSH=1 ;;
+        --raw-term)     RAW_TERM=1 ;;
+        --no-instant)   BASHSH_INSTANT=0 ;;
+        --no-sniff)     BASHSH_SNIFF=0 ;;
+        --hold-ms)      shift; BASHSH_HOLD="$(awk -v m="${1:-300}" 'BEGIN{printf "%.3f", m/1000}')" ;;
+        --hold-ms=*)    BASHSH_HOLD="$(awk -v m="${1#*=}" 'BEGIN{printf "%.3f", m/1000}')" ;;
+        -h|--help)      usage; exit 0 ;;
+        -v|--version)   echo "bash.sh $VERSION"; exit 0 ;;
+        *) echo "bash.sh: 未知参数: $1（试试 ./bash.sh -h）" >&2; exit 2 ;;
     esac
+    shift
 done
 
 BASH_BIN="$(command -v bash 2>/dev/null)"
-if [ -z "$BASH_BIN" ]; then
-    echo "bash.sh: 找不到 bash，无法启动" >&2
-    exit 1
-fi
+[ -z "$BASH_BIN" ] && { echo "bash.sh: 找不到 bash，无法启动" >&2; exit 1; }
+
+PYTHON_BIN="$(command -v python3 2>/dev/null)"
 
 if [ ! -t 0 ] || [ ! -t 1 ]; then
     if [ "$DOCTOR" -eq 0 ]; then
@@ -96,7 +105,7 @@ normalize_term() {
     [ "$RAW_TERM" -eq 1 ] && return 0
     if [ -z "${TERM:-}" ] || [ "$TERM" = "dumb" ]; then
         export TERM=xterm-256color
-        echo "bash.sh: 提示 —— TERM 为空或为 dumb，已临时改用 xterm-256color（否则方向键/补全/颜色都会退化）。" >&2
+        echo "bash.sh: 提示 —— TERM 为空或为 dumb，已临时改用 xterm-256color。" >&2
         echo "bash.sh:        不想自动改就加 --raw-term。" >&2
     elif command -v infocmp >/dev/null 2>&1 && ! infocmp "$TERM" >/dev/null 2>&1; then
         echo "bash.sh: 提示 —— 本机缺少 TERM=$TERM 的 terminfo，readline 可能退化。" >&2
@@ -115,7 +124,7 @@ normalize_tty() {
        || [ -z "$cols" ] || [ "$cols" -le 0 ] 2>/dev/null; then
         stty rows 24 columns 80 2>/dev/null || true
         export LINES=24 COLUMNS=80
-        echo "bash.sh: 提示 —— 终端没有报告窗口大小（串口/容器里很常见），已兜底为 80x24。" >&2
+        echo "bash.sh: 提示 —— 终端没有报告窗口大小，已兜底为 80x24。" >&2
     fi
 }
 
@@ -123,11 +132,14 @@ normalize_tty() {
 #  被拉起的交互式 bash 的启动脚本
 # =============================================================================
 RC_FILE="$(mktemp "${TMPDIR:-/tmp}/bash.sh.rc.XXXXXX")" || {
-    echo "bash.sh: 无法创建临时文件" >&2
-    exit 1
-}
+    echo "bash.sh: 无法创建临时文件" >&2; exit 1; }
+MUX_PY=""
 TABS_DIR=""
-cleanup() { [ -n "$TABS_DIR" ] && rm -rf "$TABS_DIR"; rm -f "$RC_FILE"; }
+cleanup() {
+    [ -n "$TABS_DIR" ] && rm -rf "$TABS_DIR"
+    [ -n "$MUX_PY" ] && rm -f "$MUX_PY"
+    rm -f "$RC_FILE"
+}
 trap cleanup EXIT HUP TERM
 
 cat >"$RC_FILE" <<'RC_EOF'
@@ -153,15 +165,15 @@ else
     __c_blue='\[\e[1;34m\]'
 fi
 
-# ---------- 标签页环境 ----------
 __tabs_dir="${BASHSH_TABS_DIR:-}"
 __tabs_id="${BASHSH_TAB_ID:-1}"
+__tabs_ctl="${BASHSH_CTL:-}"
 
 # ---------- 提示符 ----------
 if [ "${BASHSH_TITLE:-1}" = "1" ] && [ -n "${TERM:-}" ] && [ "$TERM" != "dumb" ] \
    && [ "$TERM" != "linux" ]; then
-    if [ -n "$__tabs_dir" ]; then
-        __title='\[\e]0;['"$__tabs_id"'] \u@\h: \w\a\]'   # 标签页编号进窗口标题
+    if [ -n "$__tabs_ctl" ]; then
+        __title='\[\e]0;['"$__tabs_id"'] \u@\h: \w\a\]'
     else
         __title='\[\e]0;\u@\h: \w\a\]'
     fi
@@ -169,7 +181,9 @@ else
     __title=''
 fi
 
-if [ "${BASHSH_FLUSH:-0}" = "1" ]; then
+# 攒行链路：有复用器时由它在输出侧补一次"保存光标/换行/恢复"来强刷，
+# 只有单会话模式才需要把这个技巧塞进 PS1（塞进 PS1 会干扰 readline 重绘）。
+if [ "${BASHSH_FLUSH:-0}" = "1" ] && [ "${BASHSH_MUX:-0}" != "1" ]; then
     __flush='\[\e7\]\n\[\e8\]'
 else
     __flush=''
@@ -244,84 +258,65 @@ export PAGER="${PAGER:-less}"
 export LESS="-R -F -X"
 
 # ===========================================================================
-#  标签页：状态快照 + 让出控制权
-#  切换时把本标签页的 shell 状态（目录 / 变量 / 函数 / 别名）落盘后退出，
-#  控制器再按快照把目标标签页拉起来 —— 每个标签页因此互不干扰。
+#  标签页：本 shell 常驻不动，切换由外面的复用器负责
+#    · PROMPT_COMMAND 把当前目录和"已回到提示符"告诉复用器
+#    · tabs-* 只向复用器发一个请求，自己不退出，状态也就不丢
 # ===========================================================================
-if [ -n "$__tabs_dir" ]; then
+if [ -n "$__tabs_ctl" ]; then
     __tabs_cwdfile="$__tabs_dir/tab$__tabs_id.cwd"
-    __tabs_statefile="$__tabs_dir/tab$__tabs_id.state"
-    __tabs_fnbase="$__tabs_dir/tab$__tabs_id.fnbase"
-
-    # 提示符每次出现时把当前目录写给控制器（标签页标题 = 当前目录）
-    __tabs_update() { printf '%s' "$PWD" > "$__tabs_cwdfile" 2>/dev/null; }
-
-    __tabs_save() {
-        __tabs_update
-        {
-            printf 'cd %q\n' "$PWD"
-            # 只保存"用户自己的"变量：过滤掉 bash 内置/易变变量和本脚本的 __ 前缀变量
-            declare -p 2>/dev/null | grep -Ev \
-              '^declare -[a-zA-Z-]+ (BASH[^=]*|EUID|UID|PPID|SHELLOPTS|FUNCNAME|GROUPS|RANDOM|SRANDOM|SECONDS|LINENO|EPOCH[^=]*|OPTIND|OPTERR|HISTCMD|HISTFILE|COMP_[^=]*|DIRSTACK|PIPESTATUS|_|PWD|OLDPWD|SHLVL|PS1|PS2|PS4|PROMPT_COMMAND|COLUMNS|LINES|IFS|MACHTYPE|HOSTTYPE|OSTYPE|TERM|EDITOR|PAGER|LESS|BASHSH_[^=]*|__[^=]*)='
-            # 只导出用户后来自己定义的函数（启动时就有的，比如 bash-completion，跳过）
-            if [ -r "$__tabs_fnbase" ]; then
-                while IFS= read -r __fn; do
-                    declare -f -- "$__fn" 2>/dev/null
-                done < <(comm -13 <(sort "$__tabs_fnbase") <(compgen -A function | sort))
-            fi
-            alias -p 2>/dev/null
-        } > "$__tabs_statefile" 2>/dev/null
-    }
-
-    __tabs_leave() {          # $1 = config 或 目标标签页编号
-        __tabs_save
-        printf '%s' "$1" > "$__tabs_dir/request" 2>/dev/null
-        # 把刚输入的 tabs-* 从屏幕上擦掉：
-        #   即时触发 → 光标还在命令行上，清当前行即可
-        #   回车/Paste 触发 → 光标已到下一行，先上移一行再清
-        if [ "${__tabs_instant:-0}" = "1" ]; then
-            printf '\r\033[K'
-        else
-            printf '\033[1A\r\033[K'
-        fi
-        exec 1>/dev/null 2>/dev/null    # 吞掉交互式 bash 退出时那行 "exit"
-        exit 0
-    }
-
-    # 免回车：把可能"打完 tabs-*"的按键逐个接管，收齐就立刻跳转
     __tabs_instant=0
-    __tabs_key() {            # $1 = 刚按下的字符
+
+    __tabs_update() {
+        printf '%s' "$PWD" > "$__tabs_cwdfile" 2>/dev/null
+        printf 'prompt:%s\n' "$__tabs_id" > "$__tabs_ctl" 2>/dev/null
+    }
+    PROMPT_COMMAND='__tabs_update'
+
+    __tabs_redraw() {                    # 用展开后的 PS1 把当前行重画一遍
+        if (( ${BASH_VERSINFO[0]:-0} > 4 || (${BASH_VERSINFO[0]:-0} == 4 && ${BASH_VERSINFO[1]:-0} >= 4) )); then
+            printf '%s' "${PS1@P}" 2>/dev/null
+        else
+            printf '%s@%s:%s$ ' "${USER:-user}" "$(hostname 2>/dev/null)" "$PWD"
+        fi
+    }
+
+    __tabs_request() {                   # $1 = config 或 目标编号
+        printf '%s\n' "$1" > "$__tabs_ctl" 2>/dev/null
+        if [ "${__tabs_instant:-0}" = "1" ]; then
+            READLINE_LINE=""; READLINE_POINT=0   # 让 readline 把这一行重画成空
+        else
+            printf '\r\033[K'                    # 回车/粘贴触发：擦掉本行再重画提示符
+            __tabs_redraw
+        fi
+        __tabs_instant=0
+    }
+
+    __tabs_key() {                       # 免回车：每敲一个字符就检查
         local __c="$1"
         READLINE_LINE="${READLINE_LINE:0:READLINE_POINT}${__c}${READLINE_LINE:READLINE_POINT}"
         READLINE_POINT=$((READLINE_POINT + 1))
         case "$READLINE_LINE" in
-            tabs-config) __tabs_instant=1; __tabs_leave config ;;
-            tabs-[1-9])  __tabs_instant=1; __tabs_leave "${READLINE_LINE#tabs-}" ;;
+            tabs-config) __tabs_instant=1; __tabs_request tabs-config ;;
+            tabs-[1-9])  __tabs_instant=1; __tabs_request "${READLINE_LINE#tabs-}" ;;
         esac
     }
 
-    tabs-config() { __tabs_leave config; }
-    # 只接管"组成 tabs-config / tabs-N 所需的字符"，其他按键行为完全不变
-    if [ "${BASHSH_INSTANT:-1}" = "1" ]; then
-        for __ch in t a b s - c o n f i g 1 2 3 4 5 6 7 8 9; do
-            bind -x "\"${__ch}\":__tabs_key '${__ch}'" 2>/dev/null
-        done
-        unset __ch
-    fi
-    tabs-1() { __tabs_leave 1; }
-    tabs-2() { __tabs_leave 2; }
-    tabs-3() { __tabs_leave 3; }
-    tabs-4() { __tabs_leave 4; }
-    tabs-5() { __tabs_leave 5; }
-    tabs-6() { __tabs_leave 6; }
-    tabs-7() { __tabs_leave 7; }
-    tabs-8() { __tabs_leave 8; }
-    tabs-9() { __tabs_leave 9; }
+    tabs-config() { __tabs_request tabs-config; }
+    tabs-1() { __tabs_request 1; }
+    tabs-2() { __tabs_request 2; }
+    tabs-3() { __tabs_request 3; }
+    tabs-4() { __tabs_request 4; }
+    tabs-5() { __tabs_request 5; }
+    tabs-6() { __tabs_request 6; }
+    tabs-7() { __tabs_request 7; }
+    tabs-8() { __tabs_request 8; }
+    tabs-9() { __tabs_request 9; }
 
     command_not_found_handle() {
         case "$1" in
             tabs-*)
-                printf 'bash.sh: 标签页编号只有 tabs-1 … tabs-%s（最多 %s 个）\n' "${BASHSH_MAX_TABS:-9}" "${BASHSH_MAX_TABS:-9}" >&2
+                printf 'bash.sh: 标签页编号只有 tabs-1 … tabs-%s（最多 %s 个）\n' \
+                    "${BASHSH_MAX_TABS:-9}" "${BASHSH_MAX_TABS:-9}" >&2
                 return 127 ;;
             *)
                 printf 'bash: %s: command not found\n' "$1" >&2
@@ -329,17 +324,404 @@ if [ -n "$__tabs_dir" ]; then
         esac
     }
 
-    PROMPT_COMMAND='__tabs_update'
-
-    # 启动时的函数清单作为基线（恢复状态前记录）
-    compgen -A function 2>/dev/null | sort > "$__tabs_fnbase" 2>/dev/null
-
-    # 恢复本标签页上次的状态
-    if [ -r "$__tabs_statefile" ]; then
-        . "$__tabs_statefile" >/dev/null 2>&1 || true
+    if [ "${BASHSH_INSTANT:-1}" = "1" ]; then
+        for __ch in t a b s - c o n f i g 1 2 3 4 5 6 7 8 9; do
+            bind -x "\"${__ch}\":__tabs_key '${__ch}'" 2>/dev/null
+        done
+        unset __ch
     fi
 fi
 RC_EOF
+
+# =============================================================================
+#  标签页运行时：多 pty 复用器
+# =============================================================================
+write_mux() {
+    MUX_PY="$(mktemp "${TMPDIR:-/tmp}/bash.sh.mux.XXXXXX.py")" || return 1
+    cat >"$MUX_PY" <<'MUX_EOF'
+import fcntl, os, pty, select, signal, struct, sys, termios, time, tty
+
+MAX_TABS = int(os.environ.get("BASHSH_MAX_TABS", "9"))
+RC_FILE = os.environ["BASHSH_RC"]
+TABS_DIR = os.environ["BASHSH_TABS_DIR"]
+CTL_FIFO = os.path.join(TABS_DIR, "ctl")
+BASH_BIN = os.environ.get("BASHSH_BASH", "/bin/bash")
+HOLD = float(os.environ.get("BASHSH_HOLD", "0.30"))
+SNIFF = os.environ.get("BASHSH_SNIFF", "1") == "1"
+BUFCAP = 64 * 1024
+FLUSH = os.environ.get("BASHSH_FLUSH", "0") == "1"
+FLUSH_SEQ = b"\x1b7\r\n\x1b8"
+CLEAR = b"\x1b[0m\x1b[2J\x1b[H"
+PATTERNS = ["tabs-config"] + ["tabs-%d" % i for i in range(1, MAX_TABS + 1)]
+
+
+def tty_size():
+    try:
+        r, c, _, _ = struct.unpack("HHHH", fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8))
+        return r or 24, c or 80
+    except OSError:
+        return 24, 80
+
+
+class Tab:
+    def __init__(self, idx, rows, cols):
+        self.idx = idx
+        self.mode = "prompt"
+        self.buf = bytearray()
+        self.alive = True
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            env = os.environ.copy()
+            env["BASHSH_TAB_ID"] = str(idx)
+            env["BASHSH_CTL"] = CTL_FIFO
+            try:
+                os.execve(BASH_BIN, [BASH_BIN, "--noprofile", "--rcfile", RC_FILE, "-i"], env)
+            finally:
+                os._exit(127)
+        self.resize(rows, cols)
+
+    def resize(self, rows, cols):
+        try:
+            fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        except OSError:
+            pass
+
+    def write(self, data):
+        if self.alive and data:
+            try:
+                os.write(self.fd, data)
+            except OSError:
+                pass
+
+    def append(self, data):
+        self.buf += data
+        if len(self.buf) > BUFCAP:
+            cut = len(self.buf) - BUFCAP
+            nl = self.buf.find(b"\r\n", cut)
+            cut = nl + 2 if nl != -1 else cut
+            self.buf = bytearray(self.buf[cut:])
+
+    def title(self):
+        try:
+            with open(os.path.join(TABS_DIR, "tab%d.cwd" % self.idx), "rb") as f:
+                d = f.read().decode("utf-8", "replace")
+        except OSError:
+            d = ""
+        home = os.environ.get("HOME") or ""
+        if not d:
+            d = home or "~"
+        if home and d == home:
+            return "~"
+        if home and d.startswith(home + "/"):
+            return "~" + d[len(home):]
+        return d
+
+
+class Mux:
+    def __init__(self):
+        self.rows, self.cols = tty_size()
+        self.tabs = {}
+        self.active = None
+        self.page = False
+        self.cand = b""
+        self.hold_until = None
+        self.page_line = ""
+        self.page_msg = ""
+        self.quit = False
+        if not os.path.exists(CTL_FIFO):
+            os.mkfifo(CTL_FIFO, 0o600)
+        self.ctl = os.open(CTL_FIFO, os.O_RDWR | os.O_NONBLOCK)
+
+    def ensure(self, idx):
+        t = self.tabs.get(idx)
+        if t is None or not t.alive:
+            t = Tab(idx, self.rows, self.cols)
+            self.tabs[idx] = t
+        return t
+
+    def live(self):
+        return [t for t in self.tabs.values() if t.alive]
+
+    def switch(self, idx, replay=True):
+        tab = self.ensure(idx)
+        self.active = tab
+        if replay:
+            self.emit(CLEAR + bytes(tab.buf))
+
+    def close(self, tab):
+        tab.alive = False
+        try:
+            os.close(tab.fd)
+        except OSError:
+            pass
+        self.tabs.pop(tab.idx, None)
+        if self.active is tab:
+            others = self.live()
+            if not others:
+                self.quit = True
+                return
+            self.switch(min(t.idx for t in others))
+
+    def emit(self, data):
+        """写屏幕；--flush 下若这一段不含换行，就补一次强刷让网页控制台立刻显示"""
+        if not data:
+            return
+        try:
+            os.write(1, data)
+        except OSError:
+            return
+        if FLUSH and b"\n" not in data and 32 <= data[-1] <= 126:
+            try:
+                os.write(1, FLUSH_SEQ)
+            except OSError:
+                pass
+
+    def on_output(self, tab):
+        try:
+            data = os.read(tab.fd, 65536)
+        except OSError:
+            data = b""
+        if not data:
+            self.close(tab)
+            return
+        tab.append(data)
+        if tab is self.active and not self.page:
+            self.emit(data)
+
+    # ---------- 页面 ----------
+    def page_render(self):
+        pad = " " * 12
+        cur = "当前: #%d" % (self.active.idx if self.active else 0)
+        out = ["══════════════════════════════════════════════════════════",
+               "\x1b[1;37m  标签页 (tabs)\x1b[0m\x1b[2m%s%s\x1b[0m" % (pad, cur),
+               "══════════════════════════════════════════════════════════",
+               "   #   标题（该标签页的当前目录）"]
+        for i in sorted(self.tabs):
+            t = self.tabs[i]
+            if not t.alive:
+                continue
+            mark = "*" if t is self.active else " "
+            run = "   \x1b[2m[程序运行中]\x1b[0m" if t.mode == "running" else ""
+            out.append("\x1b[1;32m %s %d\x1b[0m   %s%s" % (mark, i, t.title(), run))
+        out.append("──────────────────────────────────────────────────────────")
+        out.append("\x1b[2m  共 %d 个标签页（最多 %d 个）\x1b[0m" % (len(self.live()), MAX_TABS))
+        out.append("  输入 \x1b[1;32mtabs-1\x1b[0m … \x1b[1;32mtabs-%d\x1b[0m 切换（打完即跳，不用回车）" % MAX_TABS)
+        out.append("  \x1b[1;32mq\x1b[0m 返回当前标签页")
+        if self.page_msg:
+            out.append("")
+            out.append("  \x1b[1;37m%s\x1b[0m" % self.page_msg)
+        body = "\r\n".join(out) + "\r\n\r\n> " + self.page_line
+        self.emit(CLEAR + body.encode("utf-8"))
+
+    def page_open(self):
+        self.page = True
+        self.page_line = ""
+        self.page_msg = ""
+        self.page_render()
+
+    def page_close(self):
+        self.page = False
+        self.page_msg = ""
+        if self.active:
+            self.switch(self.active.idx)
+
+    def page_act(self, line):
+        line = line.strip()
+        if line in ("", "q", "Q"):
+            self.page_close()
+            return
+        if line in PATTERNS[1:]:
+            self.switch(int(line[5:]))
+            self.page_close()
+            return
+        if len(line) == 1 and line.isdigit() and 1 <= int(line) <= MAX_TABS:
+            self.switch(int(line))
+            self.page_close()
+            return
+        self.page_msg = "输入无效：请输入 tabs-1 … tabs-%d，或 q 返回" % MAX_TABS
+        self.page_line = ""
+        self.page_render()
+
+    def page_input(self, data):
+        for b in data:
+            if b == 3:
+                self.page_close()
+                return
+            if b in (10, 13):
+                line = self.page_line
+                os.write(1, b"\r\n")
+                self.page_line = ""
+                self.page_act(line)
+                return
+            if b in (127, 8):
+                if self.page_line:
+                    self.page_line = self.page_line[:-1]
+                    os.write(1, b"\b \b")
+                continue
+            if b < 32 or b == 27:
+                continue
+            ch = chr(b)
+            self.page_line += ch
+            os.write(1, ch.encode("utf-8"))
+            if self.page_line in PATTERNS or self.page_line in ("q", "Q"):
+                os.write(1, b"\r\x1b[K")
+                self.page_act(self.page_line)
+                return
+
+    # ---------- 键盘 ----------
+    def accept_pattern(self, s):
+        if s == "tabs-config":
+            self.page_open()
+        else:
+            self.switch(int(s[5:]))
+
+    def on_input(self):
+        try:
+            data = os.read(0, 4096)
+        except OSError:
+            return
+        if not data:
+            self.quit = True
+            return
+        if self.page:
+            self.page_input(data)
+            return
+        tab = self.active
+        if tab is None:
+            return
+        for b in data:
+            if SNIFF and tab.mode == "running":
+                self.cand += bytes([b])
+                s = self.cand.decode("latin-1")
+                if any(p.startswith(s) for p in PATTERNS):
+                    if s in PATTERNS:
+                        self.cand = b""
+                        self.hold_until = None
+                        self.accept_pattern(s)
+                        return
+                    self.hold_until = time.time() + HOLD
+                    continue
+                tab.write(self.cand)
+                self.cand = b""
+                self.hold_until = None
+            else:
+                tab.write(bytes([b]))
+                if b in (10, 13):
+                    tab.mode = "running"
+
+    def flush_cand(self):
+        if self.cand and self.active is not None:
+            self.active.write(self.cand)
+        self.cand = b""
+        self.hold_until = None
+
+    def on_ctl(self):
+        try:
+            data = os.read(self.ctl, 8192)
+        except OSError:
+            return
+        for line in data.decode("utf-8", "replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("prompt:"):
+                try:
+                    idx = int(line.split(":", 1)[1])
+                except ValueError:
+                    continue
+                t = self.tabs.get(idx)
+                if t:
+                    t.mode = "prompt"
+            elif line in PATTERNS or line == "config":
+                if line == "config":
+                    line = "tabs-config"
+                if self.page:
+                    self.page_close()
+                self.accept_pattern(line)
+            elif line.isdigit():
+                self.switch(int(line))
+
+    # ---------- 主循环 ----------
+    def run(self):
+        self.switch(1, replay=False)
+        while not self.quit:
+            fds = [0, self.ctl] + [t.fd for t in self.live()]
+            timeout = None
+            if self.hold_until is not None:
+                timeout = max(0.0, self.hold_until - time.time())
+            try:
+                r, _, _ = select.select(fds, [], [], timeout)
+            except InterruptedError:
+                r = []
+            except OSError:
+                r = []
+            if self.hold_until is not None and time.time() >= self.hold_until:
+                self.flush_cand()
+            for fd in r:
+                if fd == 0:
+                    self.on_input()
+                elif fd == self.ctl:
+                    self.on_ctl()
+                else:
+                    for t in self.live():
+                        if t.fd == fd:
+                            self.on_output(t)
+                            break
+            if self.quit:
+                break
+
+    def resize_all(self):
+        self.rows, self.cols = tty_size()
+        for t in self.live():
+            t.resize(self.rows, self.cols)
+        if self.page:
+            self.page_render()
+
+
+def main():
+    mux = Mux()
+    orig = termios.tcgetattr(0)
+
+    def on_winch(_s, _f):
+        mux.resize_all()
+
+    try:
+        signal.signal(signal.SIGWINCH, on_winch)
+    except (ValueError, OSError):
+        pass
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            signal.signal(s, lambda _s, _f: (_ for _ in ()).throw(SystemExit))
+        except (ValueError, OSError):
+            pass
+    try:
+        tty.setraw(0, termios.TCSANOW)
+        mux.run()
+    finally:
+        try:
+            termios.tcsetattr(0, termios.TCSANOW, orig)
+        except Exception:
+            pass
+        for t in mux.live():
+            try:
+                os.kill(t.pid, signal.SIGHUP)
+            except OSError:
+                pass
+        try:
+            os.write(1, b"\x1b[0m")
+        except OSError:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (KeyboardInterrupt, SystemExit):
+        sys.exit(0)
+MUX_EOF
+    return 0
+}
 
 # =============================================================================
 #  自检
@@ -349,6 +731,7 @@ doctor() {
     echo "════════ bash.sh --doctor ════════"
     echo "bash.sh 版本 : $VERSION"
     echo "bash 版本    : $("$BASH_BIN" --version 2>/dev/null | head -1)"
+    echo "python3      : ${PYTHON_BIN:-<未找到：标签页将不可用>}"
     echo
     echo "── 文件描述符 ──"
     printf '  stdin  : %s\n' "$( [ -t 0 ] && echo "是终端" || echo "不是终端（管道/重定向/无 tty）" )"
@@ -362,7 +745,7 @@ doctor() {
         if [ -n "${TERM:-}" ] && infocmp "$TERM" >/dev/null 2>&1; then
             printf '  terminfo: 存在\n'
         else
-            printf '  terminfo: 缺失（readline 会退化 → 无方向键/无补全）\n'
+            printf '  terminfo: 缺失（readline 会退化）\n'
         fi
     else
         printf '  terminfo: 本机没有 infocmp，无法检测\n'
@@ -393,10 +776,13 @@ doctor() {
     sleep 1
     echo
     echo "── 标签页 ──"
-    printf '  状态: %s（最多 %s 个，免回车跳转: %s）\n' \
-        "$( [ "$TABS_ENABLED" -eq 1 ] && echo 已启用 || echo 已用 --single 关闭 )" "$MAX_TABS" \
-        "$( [ "$BASHSH_INSTANT" -eq 1 ] && echo 开 || echo '关(--no-instant)' )"
-    printf '  命令: tabs-config / tabs-1 … tabs-%s\n' "$MAX_TABS"
+    printf '  状态: %s（最多 %s 个，免回车: %s，前台程序嗅探: %s，攒键 %sms）\n' \
+        "$( [ "$TABS_ENABLED" -eq 1 ] && echo 已启用 || echo 已用 --single 关闭 )" \
+        "$MAX_TABS" \
+        "$( [ "$BASHSH_INSTANT" -eq 1 ] && echo 开 || echo 关 )" \
+        "$( [ "$BASHSH_SNIFF" -eq 1 ] && echo 开 || echo 关 )" \
+        "$(awk -v h="$BASHSH_HOLD" 'BEGIN{printf "%d", h*1000}')"
+    printf '  运行时: %s\n' "$( [ -n "$PYTHON_BIN" ] && echo "多 pty 复用器（python3）" || echo "缺少 python3" )"
     echo
     echo "── 结论建议 ──"
     [ ! -t 0 ] && echo "  · stdin 不是终端：交互式 shell 无法工作，请在有 tty 的终端里运行。"
@@ -410,233 +796,63 @@ doctor() {
     echo "═══════════════════════════════════"
 }
 
-if [ "$DOCTOR" -eq 1 ]; then
-    doctor
-    exit 0
-fi
+if [ "$DOCTOR" -eq 1 ]; then doctor; exit 0; fi
 
 normalize_term
 normalize_tty
 
 export BASHSH_PLAIN BASHSH_TITLE BASHSH_FLUSH BASHSH_INSTANT BASHSH_MAX_TABS="$MAX_TABS"
 
-# =============================================================================
-#  标签页控制器
-# =============================================================================
-TAB_EXISTS=()
-CURRENT=1
-NEXT=""
-
-tab_create() {                     # $1 = 编号
-    local i="$1"
-    [ -n "${TAB_EXISTS[$i]:-}" ] && return 0
-    TAB_EXISTS[$i]=1
-    printf '%s' "${HOME:-~}" > "$TABS_DIR/tab$i.cwd"
-}
-
-tab_close() {                      # $1 = 编号
-    TAB_EXISTS[$1]=""
-    rm -f "$TABS_DIR/tab$1.cwd" "$TABS_DIR/tab$1.state" \
-          "$TABS_DIR/tab$1.hist" 2>/dev/null
-}
-
-tab_count() {
-    local n=0 i
-    for i in $(seq 1 "$MAX_TABS"); do [ -n "${TAB_EXISTS[$i]:-}" ] && n=$((n+1)); done
-    printf '%s' "$n"
-}
-
-tab_first() {                      # 编号最小的现存标签页
-    local i
-    for i in $(seq 1 "$MAX_TABS"); do
-        [ -n "${TAB_EXISTS[$i]:-}" ] && { printf '%s' "$i"; return 0; }
-    done
-    printf '%s' ""
-}
-
-tab_title() {                      # $1 = 编号 → 标题（当前目录，家目录缩成 ~）
-    local d
-    d=$(cat "$TABS_DIR/tab$1.cwd" 2>/dev/null)
-    [ -z "$d" ] && d="${HOME:-~}"
-    case "$d" in
-        "$HOME")      printf '~' ;;
-        "$HOME"/*)    printf '~%s' "${d#"$HOME"}" ;;
-        *)            printf '%s' "$d" ;;
-    esac
-}
-
-flush_typeahead() {                # 丢掉切换瞬间还堆在终端缓冲区里的按键
-    local __x
-    while IFS= read -rsn1 -t 0.02 __x 2>/dev/null; do :; done
-}
-
-run_tab() {                        # $1 = 编号；前台运行，直到它退出
-    flush_typeahead
-    BASHSH_TABS_DIR="$TABS_DIR" \
-    BASHSH_TAB_ID="$1" \
-    HISTFILE="$TABS_DIR/tab$1.hist" \
-        "$BASH_BIN" --noprofile --rcfile "$RC_FILE" -i
-}
-
-clear_screen() {
-    [ "$BASHSH_PLAIN" = "1" ] || printf '\033[H\033[2J'
-}
-
-render_page() {                    # $1 = 提示信息
-    local i mark c1 c2 c3 cr
-    if [ "$BASHSH_PLAIN" = "1" ]; then
-        c1=''; c2=''; c3=''; cr=''
-    else
-        c1='\033[1;37m'; c2='\033[1;32m'; c3='\033[2m'; cr='\033[0m'
-    fi
-    clear_screen
-    printf "${c1}══════════════════════════════════════════════════════════${cr}\n"
-    printf "${c1}  标签页 (tabs)${cr}${c3}                               当前: #%s${cr}\n" "$CURRENT"
-    printf "${c1}══════════════════════════════════════════════════════════${cr}\n"
-    printf "   #   标题（该标签页的当前目录）\n"
-    for i in $(seq 1 "$MAX_TABS"); do
-        [ -n "${TAB_EXISTS[$i]:-}" ] || continue
-        mark=' '
-        [ "$i" = "$CURRENT" ] && mark='*'
-        printf "${c2} %s %s${cr}   %s\n" "$mark" "$i" "$(tab_title "$i")"
-    done
-    printf "${c1}──────────────────────────────────────────────────────────${cr}\n"
-    printf "${c3}  共 %s 个标签页（最多 %s 个）${cr}\n" "$(tab_count)" "$MAX_TABS"
-    printf "  输入 ${c2}tabs-1${cr} … ${c2}tabs-%s${cr} 切换到对应标签页（不存在会新建）\n" "$MAX_TABS"
-    printf "  ${c2}q${cr} 返回当前标签页\n"
-    if [ -n "${1:-}" ]; then
-        printf "\n  ${c1}%s${cr}\n" "$1"
-    fi
-    printf '\n> '
-    # 攒行链路（--flush）下，页面里的 "> " 也要强制刷出来，否则要等你按回车才可见
-    [ "${BASHSH_FLUSH:-0}" = "1" ] && printf '\0337\r\n\0338'
-}
-
-page_read() {                      # 逐字符读入；凑够 tabs-config / tabs-N / q 立即返回
-    local buf="" ch st
-    ANSWER=""
-    while :; do
-        IFS= read -rsn1 ch; st=$?
-        if [ "$st" -gt 128 ]; then               # Ctrl+C 打断 → 当作返回
-            printf '^C\r\n'; ANSWER="q"; return 0
-        fi
-        if [ "$st" -ne 0 ]; then                 # Ctrl+D / EOF → 返回
-            printf '\r\n'; ANSWER=""; return 2
-        fi
-        case "$ch" in
-            $'\r'|$'\n'|'')                     # 回车：按普通输入处理
-                printf '\r\n'; ANSWER="$buf"; return 0 ;;
-            $'\x7f'|$'\b')                      # 退格
-                if [ -n "$buf" ]; then buf="${buf%?}"; printf '\b \b'; fi ;;
-            *)
-                buf+="$ch"; printf '%s' "$ch"
-                case "$buf" in
-                    tabs-config|tabs-[1-9]|q|Q)  # 打完即触发，无需回车
-                        printf '\r\033[K'; ANSWER="$buf"; return 0 ;;
-                esac ;;
-        esac
-    done
-}
-
-show_page() {                      # 标签页页面：静态列表 + 免回车输入
-    local ans msg=""
-    NEXT=""
-    flush_typeahead                # 别让触发跳转时多按的那下回车把页面关掉
-    while :; do
-        render_page "$msg"; msg=""
-        page_read; ans=$ANSWER
-        case "$ans" in
-            ''|q|Q)            NEXT=$CURRENT; break ;;
-            tabs-[1-9])        NEXT=${ans#tabs-} ;;
-            tabs-[0-9]*)
-                msg="输入无效：标签页编号只有 1 ~ $MAX_TABS"
-                continue ;;
-            [1-9])             NEXT=$ans ;;
-            *)
-                msg="输入无效：请输入 tabs-1 … tabs-$MAX_TABS，或 q 返回"
-                continue ;;
-        esac
-        [ -n "$NEXT" ] && break
-    done
-    clear_screen          # 离开页面时擦掉，回到干净的空屏
-}
-
-main_loop() {
-    tab_create 1
-    CURRENT=1
-    local req
-    while :; do
-        run_tab "$CURRENT"
-
-        req=$(cat "$TABS_DIR/request" 2>/dev/null)
-        rm -f "$TABS_DIR/request" 2>/dev/null
-
-        case "$req" in
-            config)
-                NEXT=""
-                show_page
-                [ -n "$NEXT" ] && tab_create "$NEXT"
-                ;;
-            [1-9])
-                NEXT=$req
-                tab_create "$NEXT"
-                ;;
-            ""|*)
-                # 没有请求 = 用户在这个标签页里 exit / Ctrl+D → 关掉该标签页
-                tab_close "$CURRENT"
-                if [ "$(tab_count)" -eq 0 ]; then
-                    printf '\n所有标签页都已关闭，退出模拟终端。\n'
-                    return 0
-                fi
-                NEXT=$(tab_first)
-                ;;
-        esac
-
-        CURRENT=${NEXT:-$CURRENT}
-        NEXT=""
-    done
-}
-
+# ---- 欢迎语 ----------------------------------------------------------------
 if [ "$QUIET" -eq 0 ]; then
     if [ "$BASHSH_PLAIN" = "1" ]; then
         printf '  bash.sh · 模拟终端\n'
-        [ "$TABS_ENABLED" -eq 1 ] && printf '  标签页: tabs-config 查看 / tabs-N 切换   |   exit 或 Ctrl+D 退出\n'
+        [ "$TABS_ENABLED" -eq 1 ] && printf '  标签页: tabs-config 查看 / tabs-N 切换（打完即跳）\n'
         printf '\n'
     else
-        printf '\033[1;37m  bash.sh · 模拟终端\033[0m\033[2m   （本质是干净的 bash 子进程，命令全部可用）\033[0m\n'
+        printf '\033[1;37m  bash.sh · 模拟终端\033[0m\033[2m   （每个标签页是独立常驻的 shell）\033[0m\n'
         if [ "$TABS_ENABLED" -eq 1 ]; then
-            printf '\033[2m  标签页: \033[0m\033[1;32mtabs-config\033[0m\033[2m 查看列表 · \033[0m\033[1;32mtabs-N\033[0m\033[2m 切换    |    exit 或 Ctrl+D 退出\033[0m\n'
-        else
-            printf '\033[2m  提示符 = 用户@主机(绿) :(白) 路径(蓝) $(白)   |   exit 或 Ctrl+D 退出\033[0m\n'
+            printf '\033[2m  标签页: \033[0m\033[1;32mtabs-config\033[0m\033[2m 列表 · \033[0m\033[1;32mtabs-N\033[0m\033[2m 切换（打完即跳，前台程序运行时也可）\033[0m\n'
         fi
-        printf '\n'
+        printf '\033[2m  退出: exit 或 Ctrl+D（关掉最后一个标签页才退出）\033[0m\n\n'
     fi
 fi
 
-sweep_stale_tabs() {                # 清掉被 kill -9 之类打断、没来得及清理的旧目录
-    local d p
-    for d in "${TMPDIR:-/tmp}"/bash.sh.tabs.*; do
-        [ -d "$d" ] || continue
-        p=${d##*/bash.sh.tabs.}; p=${p%%.*}
-        case "$p" in ''|*[!0-9]*) continue ;; esac
-        kill -0 "$p" 2>/dev/null || rm -rf "$d" 2>/dev/null
-    done
-}
-
-if [ "$TABS_ENABLED" -eq 1 ]; then
-    sweep_stale_tabs
-    TABS_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bash.sh.tabs.$$.XXXXXX")" || {
-        echo "bash.sh: 无法创建标签页临时目录，回退到单会话" >&2
-        TABS_ENABLED=0
-    }
+# ---- 启动 ------------------------------------------------------------------
+if [ "$TABS_ENABLED" -eq 1 ] && [ ! -t 0 ]; then
+    TABS_ENABLED=0
 fi
 
 if [ "$TABS_ENABLED" -eq 1 ]; then
-    # 页面里的 Ctrl+C 只当作"取消当前输入"，不要杀掉控制器；
-    # 用 trap 处理而不是 ignore，子进程 exec 后会恢复默认行为。
-    trap ':' INT
-    main_loop
+    if [ -z "$PYTHON_BIN" ]; then
+        echo "bash.sh: 提示 —— 没找到 python3，标签页功能回退成单会话。" >&2
+        TABS_ENABLED=0
+    fi
+fi
+
+if [ "$TABS_ENABLED" -eq 1 ]; then
+    sweep_stale() {
+        local d p
+        for d in "${TMPDIR:-/tmp}"/bash.sh.tabs.*; do
+            [ -d "$d" ] || continue
+            p=${d##*/bash.sh.tabs.}; p=${p%%.*}
+            case "$p" in ''|*[!0-9]*) continue ;; esac
+            kill -0 "$p" 2>/dev/null || rm -rf "$d" 2>/dev/null
+        done
+    }
+    sweep_stale
+    TABS_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bash.sh.tabs.$$.XXXXXX")" || {
+        echo "bash.sh: 无法创建标签页目录，回退单会话" >&2; TABS_ENABLED=0; }
+fi
+
+if [ "$TABS_ENABLED" -eq 1 ] && write_mux; then
+    export BASHSH_RC="$RC_FILE" BASHSH_TABS_DIR="$TABS_DIR" BASHSH_BASH="$BASH_BIN"
+    export BASHSH_HOLD BASHSH_SNIFF="$BASHSH_SNIFF" BASHSH_MUX=1
+    "$PYTHON_BIN" "$MUX_PY"
     __status=$?
+    if [ "$__status" -ne 0 ]; then
+        echo "bash.sh: 提示 —— 标签页复用器异常退出（状态 $__status），可用 ./bash.sh --single 单会话运行。" >&2
+    fi
 else
     "$BASH_BIN" --noprofile --rcfile "$RC_FILE" -i
     __status=$?
