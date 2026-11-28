@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  bash.sh —— 模拟终端  v2.2
+#  bash.sh —— 模拟终端  v2.3
 #
 #  提示符：用户名@主机名(绿) :(白) 路径(蓝) $(白)   例：example@Ubuntu:~/Desktop$
 #
 #  标签页（默认开启，最多 9 个）：
 #      tabs-config     打开标签页页面（列出数量、各标签页标题、是否在跑程序）
 #      tabs-1 … tabs-9 切换到第 N 个标签页；不存在则新建
+#      tabs-clear      清空当前标签页上面已有的文字（连重放缓冲一起清）
+#      tabs-kill       停掉当前标签页里正在运行的程序（先等价 Ctrl+C，再 SIGTERM/SIGKILL）
+#      tabs-exit       直接退出当前标签页（提示符处干净退出；有程序在跑就像关窗口一样关掉）
 #      打完即跳，不用回车；跳转后原来那行 tabs-* 会被擦掉。
 #      在 tabs-config 页面里：直接打数字（1-9）立刻跳转，也可以打 tabs-N，q 返回。
 #
@@ -33,7 +36,7 @@
 
 set -o pipefail
 
-VERSION="2.2"
+VERSION="2.3"
 QUIET=0
 DOCTOR=0
 BASHSH_PLAIN=0
@@ -48,7 +51,7 @@ MAX_TABS=9
 
 usage() {
     cat <<'EOF'
-bash.sh —— 模拟终端启动器 v2.2
+bash.sh —— 模拟终端启动器 v2.3
 
 用法: ./bash.sh [选项]
 
@@ -70,8 +73,13 @@ bash.sh —— 模拟终端启动器 v2.2
 标签页（默认启用，最多 9 个）:
   tabs-config      打开标签页页面：数量 / 各标签页标题 / 是否在跑程序
   tabs-1 … tabs-9  切换到第 N 个标签页；不存在则新建
+  tabs-clear       清空当前标签页上面的文字（重放缓冲一起清）
+  tabs-kill        结束当前标签页里正在运行的程序（前台进程组）
+  tabs-exit        直接退出当前标签页；关掉最后一个才退出整个终端
   q                在页面里返回当前标签页（打完即返回）
-  关掉标签页：在该标签页里 exit 或 Ctrl+D（关掉最后一个才退出整个终端）
+  这些命令打完即生效，不用回车；在 tabs-config 页面里也可以直接用。
+  页面里还可以直接打数字（2 就是 tabs-2）。
+  传统方式同样可用：在该标签页里 exit 或 Ctrl+D。
 
 每个标签页是独立常驻的 shell：各自的目录/变量/历史，各自一块画面，
 后台标签页里的程序会继续运行。
@@ -306,12 +314,23 @@ if [ -n "$__tabs_ctl" ]; then
         READLINE_LINE="${READLINE_LINE:0:READLINE_POINT}${__c}${READLINE_LINE:READLINE_POINT}"
         READLINE_POINT=$((READLINE_POINT + 1))
         case "$READLINE_LINE" in
-            tabs-config) __tabs_instant=1; __tabs_request tabs-config ;;
+            tabs-config|tabs-exit|tabs-clear)
+                         __tabs_instant=1; __tabs_request "$READLINE_LINE" ;;
+            tabs-kill)   __tabs_instant=1; __tabs_kill_local ;;
             tabs-[1-9])  __tabs_instant=1; __tabs_request "${READLINE_LINE#tabs-}" ;;
         esac
     }
 
+    __tabs_kill_local() {                # 在提示符处没有前台程序可结束
+        READLINE_LINE=""; READLINE_POINT=0
+        printf '\r\033[K'
+        printf 'bash.sh: tabs-kill —— 当前标签页没有正在运行的程序（要离开这个标签页请用 tabs-exit）\n'
+    }
+
     tabs-config() { __tabs_request tabs-config; }
+    tabs-exit()   { __tabs_request tabs-exit; }
+    tabs-clear()  { __tabs_request tabs-clear; }
+    tabs-kill()   { __tabs_kill_local; }
     tabs-1() { __tabs_request 1; }
     tabs-2() { __tabs_request 2; }
     tabs-3() { __tabs_request 3; }
@@ -335,11 +354,19 @@ if [ -n "$__tabs_ctl" ]; then
     }
 
     if [ "${BASHSH_INSTANT:-1}" = "1" ]; then
-        for __ch in t a b s - c o n f i g 1 2 3 4 5 6 7 8 9; do
+        # 注意：命令里出现过的字符都要绑上，漏一个字母免回车就整条不触发
+        #   tabs-config / tabs-exit / tabs-kill / tabs-clear + 数字
+        for __ch in t a b s - c o n f i g e x i k l r 1 2 3 4 5 6 7 8 9; do
             bind -x "\"${__ch}\":__tabs_key '${__ch}'" 2>/dev/null
         done
         unset __ch
     fi
+else
+    # 单会话模式（--single 或没有 python3）：给出同名命令的等价行为
+    tabs-exit()  { exit; }
+    tabs-clear() { printf '\033[0m\033[2J\033[H'; }
+    tabs-kill()  { printf 'bash.sh: 当前没有正在运行的程序（要退出用 tabs-exit）\n'; }
+    tabs-config() { printf 'bash.sh: 单会话模式（--single），没有标签页\n'; }
 fi
 RC_EOF
 
@@ -374,7 +401,9 @@ def dbg(msg):
         pass
 FLUSH_SEQ = b"\x1b7\r\n\x1b8"
 CLEAR = b"\x1b[0m\x1b[2J\x1b[H"
-PATTERNS = ["tabs-config"] + ["tabs-%d" % i for i in range(1, MAX_TABS + 1)]
+NUM_PATS = ["tabs-%d" % i for i in range(1, MAX_TABS + 1)]
+ACTIONS = ["tabs-config", "tabs-exit", "tabs-kill", "tabs-clear"]
+PATTERNS = ACTIONS + NUM_PATS
 PAT_SET = set(PATTERNS)
 MAXPLEN = max(len(p) for p in PATTERNS)
 
@@ -407,6 +436,7 @@ class Tab:
                 os.execve(BASH_BIN, [BASH_BIN, "--noprofile", "--rcfile", RC_FILE, "-i"], env)
             finally:
                 os._exit(127)
+        self.pgrp = self.pid            # 自己的进程组（= 自己的 pid）
         self.resize(rows, cols)
 
     def resize(self, rows, cols):
@@ -471,6 +501,8 @@ class Mux:
         self.cand = b""
         self.hold_until = None
         self.hidden_idle = 0.0
+        self.exit_pending = None        # (标签页编号, 截止时间)：兜底强制关闭
+        self.kill_pending = None        # (标签页编号, 进程组, 截止时间)：兜底 SIGKILL
         self.page_line = ""
         self.page_msg = ""
         self.quit = False
@@ -563,6 +595,9 @@ class Mux:
         out.append("\x1b[2m  共 %d 个标签页（最多 %d 个）\x1b[0m" % (len(self.live()), MAX_TABS))
         out.append("  输入 \x1b[1;32mtabs-1\x1b[0m … \x1b[1;32mtabs-%d\x1b[0m 或直接打数字切换（打完即跳，不用回车）" % MAX_TABS)
         out.append("  \x1b[1;32mq\x1b[0m 返回当前标签页")
+        out.append("  \x1b[2m任何时候可用：\x1b[0m\x1b[1;32mtabs-clear\x1b[0m\x1b[2m 清屏 · \x1b[0m"
+                   "\x1b[1;32mtabs-kill\x1b[0m\x1b[2m 结束程序 · \x1b[0m"
+                   "\x1b[1;32mtabs-exit\x1b[0m\x1b[2m 退出本标签页\x1b[0m")
         if self.page_msg:
             out.append("")
             out.append("  \x1b[1;37m%s\x1b[0m" % self.page_msg)
@@ -586,7 +621,11 @@ class Mux:
         if line in ("", "q", "Q"):
             self.page_close()
             return
-        if line in PATTERNS[1:]:
+        if line in ACTIONS:
+            self.page_close()
+            self.accept_pattern(line)
+            return
+        if line in NUM_PATS:
             self.switch(int(line[5:]))
             self.page_close()
             return
@@ -639,8 +678,106 @@ class Mux:
     def accept_pattern(self, s):
         if s == "tabs-config":
             self.page_open()
+        elif s == "tabs-exit":
+            self.tab_exit()
+        elif s == "tabs-kill":
+            self.tab_kill()
+        elif s == "tabs-clear":
+            self.tab_clear()
         else:
             self.switch(int(s[5:]))
+
+    # ---------- tabs-exit / tabs-kill / tabs-clear ----------
+    def show_msg(self, tab, text):
+        data = text.encode("utf-8")
+        tab.append(data)
+        if tab is self.active and not self.page:
+            self.emit(data)
+
+    def fg_pgrp(self, tab):
+        try:
+            return os.tcgetpgrp(tab.fd)
+        except OSError:
+            return None
+
+    def tab_clear(self):
+        """tabs-clear：清空当前标签页的画面（屏幕 + 重放缓冲都清）"""
+        tab = self.active
+        if tab is None:
+            return
+        if self.page:
+            self.page_close()
+        tab.buf = bytearray(CLEAR)
+        tab.hidden = bytearray()
+        tab.echoq = bytearray()
+        tab.swallow = bytearray()
+        self.cand = b""
+        self.hold_until = None
+        dbg("tab_clear %d" % tab.idx)
+        if self.fg_pgrp(tab) == tab.pgrp:
+            # 在提示符处：交给 readline 的 clear-screen（Ctrl+L），它会清屏并重画提示符
+            tab.write(b"\x0c")
+        else:
+            # 有程序在前台：直接清屏，程序之后的输出照常追加
+            self.emit(CLEAR)
+
+    def tab_kill(self):
+        """tabs-kill：停掉当前标签页里正在运行的程序
+        第一步等价于 Ctrl+C（SIGINT 送到前台进程组，循环/复合命令也能停），
+        0.6 秒还没回到提示符就 SIGTERM，再 0.7 秒还不退就 SIGKILL。"""
+        tab = self.active
+        if tab is None or not tab.alive:
+            return
+        fg = self.fg_pgrp(tab)
+        if not fg or fg == tab.pgrp:
+            self.show_msg(tab, "\r\nbash.sh: 当前标签页没有正在运行的程序（要离开这个标签页请用 tabs-exit）\r\n")
+            return
+        tab.write(b"\x03")                  # 和 Ctrl+C 完全一样：由 tty 驱动送给前台进程组
+        self.kill_pending = [tab.idx, time.time() + 0.6, 1]
+        dbg("tab_kill tab%d fg=%d (SIGINT via 0x03)" % (tab.idx, fg))
+
+    def tab_exit(self):
+        """tabs-exit：直接退出当前标签页（提示符处干净退出；有程序在跑就像关窗口一样关掉）"""
+        tab = self.active
+        if tab is None or not tab.alive:
+            return
+        if self.page:
+            self.page_close()
+        self.cand = b""
+        self.hold_until = None
+        fg = self.fg_pgrp(tab)
+        if fg == tab.pgrp:                       # 在提示符处：走 exit，历史照常落盘
+            tab.write(b"exit\n")
+            self.exit_pending = (tab.idx, time.time() + 1.0)
+            dbg("tab_exit (clean) tab%d" % tab.idx)
+        else:                                    # 有程序在跑：直接关，子进程收到 SIGHUP
+            dbg("tab_exit (force) tab%d" % tab.idx)
+            self.close(tab)
+
+    def check_pending(self):
+        now = time.time()
+        if self.exit_pending and now >= self.exit_pending[1]:
+            idx = self.exit_pending[0]
+            self.exit_pending = None
+            t = self.tabs.get(idx)
+            if t is not None and t.alive:
+                dbg("exit fallback: 强制关闭 tab%d" % idx)
+                self.close(t)
+        if self.kill_pending and now >= self.kill_pending[1]:
+            idx, _, stage = self.kill_pending
+            self.kill_pending = None
+            t = self.tabs.get(idx)
+            if t is not None and t.alive:
+                fg = self.fg_pgrp(t)
+                if fg and fg != t.pgrp:          # 还在跑 → 升级
+                    sig = signal.SIGTERM if stage == 1 else signal.SIGKILL
+                    try:
+                        os.killpg(fg, sig)
+                        dbg("tab_kill escalate stage=%d sig=%d pgrp=%d" % (stage, sig, fg))
+                    except OSError:
+                        pass
+                    if stage == 1:
+                        self.kill_pending = [idx, now + 0.7, 2]
 
     def send_bytes(self, tab, data, hide=False):
         """把按键送给子进程。hide=True：这一段可能是 tabs-* 的开头，先不在屏幕上显示，
@@ -876,6 +1013,10 @@ class Mux:
             if self.hidden_idle:                     # 藏着的按键要等"闲置补上屏"的定时器
                 left = max(0.0, REVEAL_IDLE - (time.time() - self.hidden_idle))
                 timeout = left if timeout is None else min(timeout, left)
+            for pend in (self.exit_pending, self.kill_pending):
+                if pend:
+                    left = max(0.0, pend[-1] - time.time())
+                    timeout = left if timeout is None else min(timeout, left)
             try:
                 r, _, _ = select.select(fds, [], [], timeout)
             except InterruptedError:
@@ -897,6 +1038,7 @@ class Mux:
                 if fd == 0:
                     self.on_input()
             self.check_idle_reveal()
+            self.check_pending()
             if self.quit:
                 break
 
@@ -1043,6 +1185,7 @@ if [ "$QUIET" -eq 0 ]; then
         printf '\033[1;37m  bash.sh · 模拟终端\033[0m\033[2m   （每个标签页是独立常驻的 shell）\033[0m\n'
         if [ "$TABS_ENABLED" -eq 1 ]; then
             printf '\033[2m  标签页: \033[0m\033[1;32mtabs-config\033[0m\033[2m 列表 · \033[0m\033[1;32mtabs-N\033[0m\033[2m 切换（打完即跳，前台程序运行时也可）\033[0m\n'
+            printf '\033[2m          \033[0m\033[1;32mtabs-clear\033[0m\033[2m 清屏 · \033[0m\033[1;32mtabs-kill\033[0m\033[2m 结束程序 · \033[0m\033[1;32mtabs-exit\033[0m\033[2m 退出本标签页\033[0m\n'
         fi
         printf '\033[2m  退出: exit 或 Ctrl+D（关掉最后一个标签页才退出）\033[0m\n\n'
     fi
