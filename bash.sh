@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  bash.sh —— 模拟终端  v2.5
+#  bash.sh —— 模拟终端  v2.6
 #
 #  提示符：用户名@主机名(绿) :(白) 路径(蓝) $(白)   例：example@Ubuntu:~/Desktop$
 #
@@ -41,7 +41,7 @@
 
 set -o pipefail
 
-VERSION="2.5"
+VERSION="2.6"
 QUIET=0
 DOCTOR=0
 BASHSH_PLAIN=0
@@ -56,7 +56,7 @@ MAX_TABS=9
 
 usage() {
     cat <<'EOF'
-bash.sh —— 模拟终端启动器 v2.5
+bash.sh —— 模拟终端启动器 v2.6
 
 用法: ./bash.sh [选项]
 
@@ -71,6 +71,7 @@ bash.sh —— 模拟终端启动器 v2.5
       --plain      关闭所有颜色
       --no-title   不发送窗口标题(OSC)序列
       --flush      攒行链路兼容模式（串口 / 网页控制台 / IPMI SOL）
+                   强刷只做"保存/恢复光标"，不会滚屏；BASHSH_FLUSH_NL=1 换回旧行为
       --raw-term   不自动修正空或 dumb 的 TERM
   -h, --help       显示本帮助
   -v, --version    显示版本
@@ -428,7 +429,13 @@ def dbg(msg):
             f.write("%.3f %s\n" % (time.time(), msg))
     except OSError:
         pass
-FLUSH_SEQ = b"\x1b7\r\n\x1b8"
+# 强刷：只做"保存/恢复光标"，绝不让屏幕滚行（旧版是 \e7\r\n\e8，
+# 光标在最后一行时那个 \r\n 会真的滚屏，表现为提示符一路往上跑、压住上面的输出）。
+# 个别控制台如果这样还刷不出来，用 BASHSH_FLUSH_NL=1 换回旧的行内换行版本。
+if os.environ.get("BASHSH_FLUSH_NL", "0") == "1":
+    FLUSH_SEQ = b"\x1b7\r\n\x1b8"
+else:
+    FLUSH_SEQ = b"\x1b7\x1b8"
 CLEAR = b"\x1b[0m\x1b[2J\x1b[H"
 NUM_PATS = ["tabs-%d" % i for i in range(1, MAX_TABS + 1)]
 ACTIONS = ["tabs-config", "tabs-exit", "tabs-kill", "tabs-clear", "tabs-enter", "tabs-tab"]
@@ -530,6 +537,8 @@ class Mux:
         self.cand = b""
         self.hold_until = None
         self.hidden_idle = 0.0
+        self.last_flush = 0.0
+        self.enter_guard = 0.0
         self.exit_pending = None        # (标签页编号, 截止时间)：兜底强制关闭
         self.kill_pending = None        # (标签页编号, 进程组, 截止时间)：兜底 SIGKILL
         self.page_line = ""
@@ -576,14 +585,19 @@ class Mux:
             self.switch(min(t.idx for t in others))
 
     def emit(self, data):
-        """写屏幕；--flush 下若这一段不含换行，就补一次强刷让网页控制台立刻显示"""
+        """写屏幕；--flush 下若这一段不含换行，就补一次强刷让网页控制台立刻显示。
+        强刷有去抖：60ms 内的连续片段只补一次，免得 python3 的 ">>> " 这种没有换行的
+        连续输出把屏幕刷得到处跳。"""
         if not data:
             return
         try:
             os.write(1, data)
         except OSError:
             return
-        if FLUSH and b"\n" not in data and 32 <= data[-1] <= 126:
+        now = time.time()
+        if (FLUSH and b"\n" not in data and 32 <= data[-1] <= 126
+                and now - self.last_flush >= 0.06):
+            self.last_flush = now
             try:
                 os.write(1, FLUSH_SEQ)
             except OSError:
@@ -734,6 +748,8 @@ class Mux:
         self.cand = b""
         self.hold_until = None
         tab.write(data)
+        if data == b"\r":
+            self.enter_guard = time.time()
         dbg("send_key tab%d %r" % (tab.idx, data))
 
     # ---------- tabs-exit / tabs-kill / tabs-clear ----------
@@ -966,17 +982,35 @@ class Mux:
         if not data:
             self.quit = True
             return
+        # 有些控制台（翼龙/Pterodactyl 面板等）回车发的是 CRLF，pty 会当成两次回车
+        #（一次执行 + 一次空行）。这里归一成单个 CR。
+        if b"\r\n" in data:
+            data = data.replace(b"\r\n", b"\r")
         if self.page:
             self.page_input(data)
             return
+        # 刚由 tabs-enter 注入过回车：紧跟着的重复回车吞掉，免得"按一次跳好几行"
+        if self.enter_guard:
+            if data[:1] in (b"\r", b"\n") and time.time() - self.enter_guard <= 0.35:
+                data = data[1:]
+                self.enter_guard = 0.0
+                dbg("  swallowed duplicate enter")
+                if not data:
+                    return
+            elif data[:1] and 32 <= data[0] <= 126:
+                self.enter_guard = 0.0
         tab = self.active
         if tab is None:
             return
         busy = tab.mode == "running" or tab.foreground_busy()
-        dbg("input %r mode=%s busy=%s" % (data, tab.mode, busy))
+        # 「攒键」只在真的切到前台程序时做（mode 由 PROMPT_COMMAND 精确维护）。
+        # 只靠 icanon 判断出来的"忙"常常是 bash 两行命令之间的瞬间窗口，
+        # 这时攒键会把行尾字符扣住，赶上回车就丢字（就是面板上"结尾的 t 没了"）。
+        hold_ok = tab.mode == "running"
+        dbg("input %r mode=%s busy=%s hold=%s" % (data, tab.mode, busy, hold_ok))
         for b in data:
             if SNIFF and busy:
-                if self.busy_key(tab, b):
+                if self.busy_key(tab, b, hold_ok):
                     return
             else:
                 self.send_bytes(tab, bytes([b]))
@@ -985,16 +1019,21 @@ class Mux:
                     tab.recent_in.clear()
                     dbg("  tab%d -> running" % tab.idx)
 
-    def busy_key(self, tab, b):
+    def busy_key(self, tab, b, hold_ok=True):
         """有程序在前台时的一个按键：攒键 → 送程序 → 决定上不上屏。返回 True 表示已切走"""
-        if not (32 <= b <= 126):        # 回车、Tab、Ctrl+C、退格：先把藏着的前缀补上屏
-            self.cand = b""
+        if not (32 <= b <= 126):        # 回车、Tab、Ctrl+C、退格：先把攒着的前缀送出去
+            if self.cand:
+                self.send_bytes(tab, self.cand, hide=True)   # 关键：不能丢（以前直接扔了）
+                self.cand = b""
             self.hold_until = None
             self.force_reveal(tab)
             self.send_bytes(tab, bytes([b]))
             if b in (10, 13):
                 tab.recent_in.clear()
             return False
+        if not hold_ok:                 # 不是真前台程序：立刻送出去，只保留后缀识别
+            self.send_bytes(tab, bytes([b]))
+            return self.ring_hit(tab)
         ch = chr(b)
         if self.cand or any(p.startswith(ch) for p in PATTERNS):
             self.cand += bytes([b])
